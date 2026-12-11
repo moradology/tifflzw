@@ -1,4 +1,4 @@
-//! Fast, zero-dependency, hostile-input-hardened TIFF LZW decoder (MSB-first, early-change).
+#![doc = include_str!("../README.md")]
 
 use std::fmt;
 
