@@ -15,7 +15,7 @@ static void generate(const char *name, int w, int h, int tiled, int noisy) {
     uint32_t state = 123;
     for (int i=0; i<n; ++i) {
         state = state * 1664525u + 1013904223u;
-        src[i] = noisy ? state >> 24 : (i/71)%5;
+        src[i] = noisy ? (uint8_t)(state >> 24) : (uint8_t)((i / 71) % 5);
     }
     TIFF *t = TIFFOpen("input.tif", "w");
     CHECK(t);
