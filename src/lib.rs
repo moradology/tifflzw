@@ -37,6 +37,55 @@ const EOI_CODE: u16 = 257;
 const FIRST_CODE: u16 = 258;
 const MAX_TABLE: usize = 4096;
 
+/// Overflow-safe MSB-first bit cursor over a byte slice of length `src_len`.
+///
+/// Tracks absolute bit position in `u64` so 32-bit / `wasm32` inputs `>= 512 MiB` never
+/// overflow `usize` when computing `src_len * 8` or advancing the bit position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BitCursor {
+    bit_pos: u64,
+    src_bits: u64,
+}
+
+impl BitCursor {
+    #[inline(always)]
+    fn new(src_len: usize) -> Option<Self> {
+        let src_bits = u64::try_from(src_len).ok()?.checked_mul(8)?;
+        Some(Self {
+            bit_pos: 0,
+            src_bits,
+        })
+    }
+
+    #[inline(always)]
+    fn byte_pos(self) -> usize {
+        (self.bit_pos >> 3) as usize
+    }
+
+    #[inline(always)]
+    fn bit_off(self) -> u32 {
+        (self.bit_pos & 7) as u32
+    }
+
+    /// True when at least 8 full bytes remain from `self.byte_pos()`, safe for an unaligned
+    /// `u64` load at `src_ptr.add(self.byte_pos())`.
+    #[inline(always)]
+    fn has_fast_chunk(self, src_len: usize) -> bool {
+        (self.bit_pos >> 3).saturating_add(8) <= src_len as u64
+    }
+
+    /// True when at least `code_bits` remain before `src_bits`.
+    #[inline(always)]
+    fn has_bits(self, code_bits: u32) -> bool {
+        self.bit_pos.saturating_add(u64::from(code_bits)) <= self.src_bits
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, bits: u32) {
+        self.bit_pos += u64::from(bits);
+    }
+}
+
 struct DictionaryCursor {
     next_code: u16,
     code_bits: u32,
@@ -116,7 +165,9 @@ impl LzwDecoder {
     ) -> Result<usize, Error> {
         let src_len = src.len();
         let src_ptr = src.as_ptr();
-        let src_bits = src_len * 8;
+        let mut bits = BitCursor::new(src_len).ok_or(Error::InvalidStream(
+            "LZW input buffer exceeds bit-addressable limit",
+        ))?;
 
         let out_len = out.len();
         if out_len > u32::MAX as usize {
@@ -136,7 +187,6 @@ impl LzwDecoder {
         };
         let out_ptr = out.as_mut_ptr();
 
-        let mut bit_pos: usize = 0;
         let mut out_pos: usize = 0;
 
         let mut cursor = DictionaryCursor::reset();
@@ -149,27 +199,27 @@ impl LzwDecoder {
         /// Read a `code_bits`-wide big-endian LZW code from the tail of `src_ptr[..src_len]`.
         ///
         /// # Safety
-        /// `src_ptr` must be valid for reads of `src_len` bytes, and `code_bits` must be in `9..=12`.
+        /// `src_ptr` must be valid for reads of `src_len` bytes, `bits.src_bits` must equal
+        /// `(src_len as u64) * 8`, and `code_bits` must be in `9..=12`.
         #[inline(always)]
         unsafe fn read_code_slow(
             src_ptr: *const u8,
             src_len: usize,
-            bit_pos: &mut usize,
+            bits: &mut BitCursor,
             code_bits: u32,
         ) -> Option<u16> {
-            let bp = *bit_pos;
-            if bp + (code_bits as usize) > src_len * 8 {
+            if !bits.has_bits(code_bits) {
                 return None;
             }
-            let byte_pos = bp >> 3;
-            let bit_off = (bp & 7) as u32;
+            let byte_pos = bits.byte_pos();
+            let bit_off = bits.bit_off();
             let mut chunk: u64 = 0;
             let avail = (src_len - byte_pos).min(8);
             for k in 0..avail {
                 // SAFETY: `k < avail <= src_len - byte_pos`, so `byte_pos + k < src_len`.
                 chunk |= (unsafe { *src_ptr.add(byte_pos + k) } as u64) << (56 - k * 8);
             }
-            *bit_pos = bp + (code_bits as usize);
+            bits.advance(code_bits);
             Some(((chunk << bit_off) >> (64 - code_bits)) as u16)
         }
 
@@ -181,8 +231,8 @@ impl LzwDecoder {
                 let len = (entry >> 48) as usize;
                 let first = entry as u8;
                 if len <= 6 {
-                    if out_pos + 8 <= out_len {
-                        // SAFETY: `out_pos + 8 <= out_len` guarantees 8 writable bytes at `out_ptr.add(out_pos)`.
+                    if out_len - out_pos >= 8 {
+                        // SAFETY: `out_len - out_pos >= 8` guarantees 8 writable bytes at `out_ptr.add(out_pos)`.
                         unsafe {
                             (out_ptr.add(out_pos) as *mut u64).write_unaligned(entry.to_le());
                         }
@@ -198,10 +248,10 @@ impl LzwDecoder {
                             );
                         }
                         if avail < len {
-                            return excess(out_pos + len);
+                            return excess(out_pos.saturating_add(len));
                         }
                     }
-                } else if out_pos + len <= out_len {
+                } else if out_len - out_pos >= len {
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
                     // SAFETY: Dictionary entry `off..off+len` was previously written before `out_pos` (non-overlapping) and `out_pos + len <= out_len`.
                     unsafe {
@@ -222,7 +272,7 @@ impl LzwDecoder {
                             avail,
                         );
                     }
-                    return excess(out_pos + len);
+                    return excess(out_pos.saturating_add(len));
                 }
                 if $insert_table && (cursor.next_code as usize) < MAX_TABLE {
                     let new_entry = extend_entry(prev_entry, first, prev_out_pos);
@@ -234,20 +284,20 @@ impl LzwDecoder {
             }};
         }
 
-        // Fast inner loop: guaranteed `byte_pos + 8 <= src_len` and `out_pos + 16 <= out_len`
+        // Fast inner loop: guaranteed `byte_pos + 8 <= src_len` and `out_len - out_pos >= 16`
         // so bit reading is completely branchless and inline 8-byte stores need zero bounds checks.
         // Crucially, literals `0..256` and dictionary entries `258..cursor.next_code` share the EXACT
         // same `entries[code]` fast path, eliminating the 50/50 unpredictable `code < 256` branch
         // misprediction storm on high-entropy `LZW_P1` blocks!
-        'main: while (bit_pos >> 3) + 8 <= src_len && out_pos + 16 <= out_len {
+        'main: while bits.has_fast_chunk(src_len) && out_len - out_pos >= 16 {
             // Specialized 4-code 12-bit batch fast path: 4 * 12 + (<=7) = 55 <= 64 bits, so a
             // single `u64::from_be_bytes` load feeds 4 codes with zero refill branches, constant
             // shifts, and no `cursor.code_bits` growth checks.
             if cursor.code_bits == 12 && prev_entry != 0 {
-                while (bit_pos >> 3) + 8 <= src_len && out_pos + 40 <= out_len {
-                    let byte_pos = bit_pos >> 3;
-                    let bit_off = (bit_pos & 7) as u32;
-                    // SAFETY: `byte_pos + 8 <= src_len` guarantees 8 readable bytes at `src_ptr.add(byte_pos)`.
+                while bits.has_fast_chunk(src_len) && out_len - out_pos >= 40 {
+                    let byte_pos = bits.byte_pos();
+                    let bit_off = bits.bit_off();
+                    // SAFETY: `has_fast_chunk` guarantees `byte_pos + 8 <= src_len`, so 8 readable bytes exist at `src_ptr.add(byte_pos)`.
                     let aligned = u64::from_be_bytes(unsafe {
                         (src_ptr.add(byte_pos) as *const [u8; 8]).read_unaligned()
                     }) << bit_off;
@@ -277,24 +327,24 @@ impl LzwDecoder {
                             emit_normal!(c2, insert: true, grow_width: false);
                             emit_normal!(c3, insert: true, grow_width: false);
                         }
-                        bit_pos += 48;
+                        bits.advance(48);
                         continue;
                     }
                     break;
                 }
-                if (bit_pos >> 3) + 8 > src_len || out_pos + 16 > out_len {
+                if !bits.has_fast_chunk(src_len) || out_len - out_pos < 16 {
                     break 'main;
                 }
             }
 
-            let byte_pos = bit_pos >> 3;
-            let bit_off = (bit_pos & 7) as u32;
+            let byte_pos = bits.byte_pos();
+            let bit_off = bits.bit_off();
             // SAFETY: Loop guard ensures `byte_pos + 8 <= src_len`, so 8 readable bytes exist at `src_ptr.add(byte_pos)`.
             let chunk = u64::from_be_bytes(unsafe {
                 (src_ptr.add(byte_pos) as *const [u8; 8]).read_unaligned()
             });
             let code = ((chunk << bit_off) >> (64 - cursor.code_bits)) as u16;
-            bit_pos += cursor.code_bits as usize;
+            bits.advance(cursor.code_bits);
 
             if code < cursor.next_code && (code & !1) != CLEAR_CODE {
                 emit_normal!(code, insert: prev_entry != 0, grow_width: true);
@@ -310,7 +360,7 @@ impl LzwDecoder {
             if code == EOI_CODE {
                 // Scrub up to 8 bytes past `out_pos` that the previous 8-byte `write_unaligned`
                 // fast-path entry may have written (bits 48..64 carry entry length).
-                let clear_end = (out_pos + 8).min(out_len);
+                let clear_end = out_pos.saturating_add(8).min(out_len);
                 out[out_pos..clear_end].fill(0);
                 return Ok(out_pos);
             }
@@ -327,11 +377,11 @@ impl LzwDecoder {
                 let new_entry = extend_entry(prev_entry, first, out_pos);
 
                 if new_len <= 6 {
-                    // SAFETY: Main loop guard guarantees `out_pos + 16 <= out_len`, so 8 writable bytes exist at `out_ptr.add(out_pos)`.
+                    // SAFETY: Main loop guard guarantees `out_len - out_pos >= 16`, so 8 writable bytes exist at `out_ptr.add(out_pos)`.
                     unsafe {
                         (out_ptr.add(out_pos) as *mut u64).write_unaligned(new_entry.to_le());
                     }
-                } else if out_pos + new_len <= out_len {
+                } else if out_len - out_pos >= new_len {
                     // SAFETY: `prev_out_pos + prev_len <= out_pos` (non-overlapping) and `out_pos + prev_len + 1 <= out_len`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
@@ -355,7 +405,7 @@ impl LzwDecoder {
                             *out_ptr.add(out_pos + prev_len as usize) = first;
                         }
                     }
-                    return excess(out_pos + new_len);
+                    return excess(out_pos.saturating_add(new_len));
                 }
 
                 if (cursor.next_code as usize) < MAX_TABLE {
@@ -371,12 +421,10 @@ impl LzwDecoder {
         }
 
         // Tail loop (last <= 8 input bytes or last <= 16 output bytes)
-        while bit_pos + (cursor.code_bits as usize) <= src_bits
-            && (!allow_prefix || out_pos < out_len)
-        {
+        while bits.has_bits(cursor.code_bits) && (!allow_prefix || out_pos < out_len) {
             // SAFETY: `src_ptr` is valid for `src_len` bytes and `cursor.code_bits` is in `9..=12`.
             let Some(code) =
-                (unsafe { read_code_slow(src_ptr, src_len, &mut bit_pos, cursor.code_bits) })
+                (unsafe { read_code_slow(src_ptr, src_len, &mut bits, cursor.code_bits) })
             else {
                 break;
             };
@@ -413,7 +461,7 @@ impl LzwDecoder {
                     }
                 }
                 if avail < new_len {
-                    return excess(out_pos + new_len);
+                    return excess(out_pos.saturating_add(new_len));
                 }
                 let new_entry = extend_entry(prev_entry, first, out_pos);
                 if (cursor.next_code as usize) < MAX_TABLE {
@@ -427,7 +475,7 @@ impl LzwDecoder {
             }
         }
 
-        let clear_end = (out_pos + 8).min(out_len);
+        let clear_end = out_pos.saturating_add(8).min(out_len);
         out[out_pos..clear_end].fill(0);
         Ok(out_pos)
     }
