@@ -612,3 +612,45 @@ mod proptests {
         }
     }
 }
+
+#[test]
+fn bit_cursor_handles_512mib_and_32bit_boundaries_without_overflow() {
+    // 512 MiB = 1 << 29 bytes = 2^32 bits (where `src_len * 8` overflows 32-bit `usize`).
+    let half_gib = 1usize << 29;
+    let mut cursor = BitCursor::new(half_gib + 16).expect("512 MiB + 16 must fit in u64 bits");
+    assert_eq!(cursor.src_bits, (half_gib as u64 + 16) * 8);
+
+    // Position 4 bits before the 2^32-bit boundary and step cleanly across it.
+    cursor.bit_pos = (1u64 << 32) - 4;
+    assert_eq!(cursor.byte_pos(), half_gib - 1);
+    assert_eq!(cursor.bit_off(), 4);
+    assert!(cursor.has_fast_chunk(half_gib + 16));
+    assert!(cursor.has_bits(12));
+
+    cursor.advance(12);
+    assert_eq!(cursor.bit_pos, (1u64 << 32) + 8);
+    assert_eq!(cursor.byte_pos(), half_gib + 1);
+    assert_eq!(cursor.bit_off(), 0);
+    assert!(cursor.has_fast_chunk(half_gib + 16));
+
+    // Advance into the final 7 bytes: fast chunk must become false, tail bits remain bounded.
+    cursor.bit_pos = (half_gib as u64 + 9) * 8;
+    assert!(!cursor.has_fast_chunk(half_gib + 16));
+    assert!(cursor.has_bits(12));
+    cursor.bit_pos = (half_gib as u64 + 16) * 8 - 11;
+    assert!(!cursor.has_bits(12));
+    assert!(cursor.has_bits(11));
+
+    // Near 32-bit usize::MAX (4 GiB - 1 bytes): no overflow in `src_len * 8` or `byte_pos + 8`.
+    let max_u32_len = u32::MAX as usize;
+    let mut near_max = BitCursor::new(max_u32_len).expect("u32::MAX bytes must fit in u64 bits");
+    near_max.bit_pos = ((max_u32_len as u64) - 8) * 8;
+    assert!(near_max.has_fast_chunk(max_u32_len));
+    near_max.advance(8);
+    assert!(!near_max.has_fast_chunk(max_u32_len));
+    assert!(near_max.has_bits(12));
+
+    // On 64-bit targets, `usize::MAX * 8` overflows `u64` and must return `None` cleanly.
+    #[cfg(target_pointer_width = "64")]
+    assert!(BitCursor::new(usize::MAX).is_none());
+}
