@@ -128,7 +128,7 @@ fn extend_entry(prev: u64, suffix: u8, offset: usize) -> u64 {
     }
 }
 
-/// Reusable thread-local flat-table state for high-throughput MSB-first TIFF LZW decoding.
+/// Reusable flat-table state for high-throughput MSB-first TIFF LZW decoding.
 ///
 /// Compact 8-byte dictionary entries (`[u64; 4096]` = 32 KiB, 100% L1d-resident on Zen 4 & M5):
 /// - Bits `48..64`: decoded string length (`1..=4096`).
@@ -137,6 +137,9 @@ fn extend_entry(prev: u64, suffix: u8, offset: usize) -> u64 {
 /// - If `len > 6`: bits `0..8` hold `first_byte`, bits `16..48` hold the `u32` byte offset in `out`
 ///   where this string was previously written, emitted via a linear non-overlapping copy.
 /// - In both cases, `entry as u8` is always `first_byte`.
+///
+/// The decoder is a plain value (not thread-local): create one per thread, or reuse one across
+/// strips and tiles. Decoding never allocates.
 pub struct LzwDecoder {
     entries: [u64; MAX_TABLE],
 }
