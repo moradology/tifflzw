@@ -75,7 +75,7 @@ exceeds `u64::MAX` return `Error::InputTooLarge`.
   regenerates three fixtures: an LZW tile that covers 9–12 bit codes and dictionary
   resets, a strip of repeated runs, and a short final strip. Both the compressed
   fixtures and the decoded bytes must match exactly. To replay the checked-in fixtures
-  offline, run `cargo test --locked --test libtiff`.
+  offline, run `cargo test --test libtiff`.
 
 ## License
 
