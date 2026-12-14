@@ -4,6 +4,7 @@ use std::fmt;
 
 /// Error returned when decoding a TIFF LZW stream fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The LZW bitstream is malformed (e.g. out-of-range code or non-literal after CLEAR).
     InvalidStream(&'static str),
@@ -14,6 +15,10 @@ pub enum Error {
         /// Minimum decoded byte count required by the stream.
         required: usize,
     },
+    /// The stream ended (or was truncated) without an `EOI` code.
+    ///
+    /// Only returned by [`LzwDecoder::decode_complete`].
+    MissingEoi,
 }
 
 impl fmt::Display for Error {
@@ -26,6 +31,7 @@ impl fmt::Display for Error {
                     "TIFF LZW output overflow: buffer {capacity} bytes, need at least {required}"
                 )
             }
+            Self::MissingEoi => f.write_str("TIFF LZW stream ended without EOI code"),
         }
     }
 }
@@ -150,18 +156,32 @@ impl LzwDecoder {
         Self { entries }
     }
 
-    /// Decode a TIFF MSB-first (early-change) LZW stream directly into `out`.
-    /// Returns the number of decoded bytes written, stopping when the destination is full.
-    pub fn decode(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        self.decode_into(src, out, true)
+    /// Decode a prefix of a TIFF MSB-first (early-change) LZW stream into `out`.
+    ///
+    /// Stops at the first of: `out` is full, an `EOI` code, or the end of `src`. A stream
+    /// without `EOI` is accepted. Returns the number of bytes `n` written; `out[n..]` is left
+    /// untouched, on success and on error.
+    #[inline]
+    pub fn decode_prefix(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        self.decode_impl::<true>(src, out)
+    }
+
+    /// Decode a complete TIFF MSB-first (early-change) LZW stream into `out`.
+    ///
+    /// The stream must end with an `EOI` code: returns [`Error::MissingEoi`] if `src` ends
+    /// (or is truncated) before `EOI`, and [`Error::OutputOverflow`] if the decoded data does
+    /// not fit in `out`. Returns the number of bytes `n` written; `out[n..]` is left untouched,
+    /// on success and on error.
+    #[inline]
+    pub fn decode_complete(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        self.decode_impl::<false>(src, out)
     }
 
     #[inline(never)]
-    pub fn decode_into(
+    fn decode_impl<const ALLOW_PREFIX: bool>(
         &mut self,
         src: &[u8],
         out: &mut [u8],
-        allow_prefix: bool,
     ) -> Result<usize, Error> {
         let src_len = src.len();
         let src_ptr = src.as_ptr();
@@ -176,7 +196,7 @@ impl LzwDecoder {
             ));
         }
         let excess = |got| {
-            if allow_prefix {
+            if ALLOW_PREFIX {
                 Ok(out_len)
             } else {
                 Err(Error::OutputOverflow {
@@ -188,6 +208,48 @@ impl LzwDecoder {
         let out_ptr = out.as_mut_ptr();
 
         let mut out_pos: usize = 0;
+
+        // Original contents of `out[out_pos..out_pos + 8]`, valid whenever `out_len - out_pos >= 16`.
+        // Short phrases are emitted with one 8-byte store; merging these bytes into the store's
+        // tail means nothing at or past `out_pos` is ever modified, so `out[n..]` is preserved.
+        // Tracking them in a register (instead of re-reading `out`) avoids a load that partially
+        // overlaps the previous store, which would defeat store-to-load forwarding.
+        let mut ahead: u64 = 0;
+        macro_rules! reload_ahead {
+            () => {
+                if out_len - out_pos >= 8 {
+                    // SAFETY: `out_len - out_pos >= 8` guarantees 8 readable bytes at `out_ptr.add(out_pos)`.
+                    ahead = u64::from_le(unsafe {
+                        (out_ptr.add(out_pos) as *const u64).read_unaligned()
+                    });
+                }
+            };
+        }
+        reload_ahead!();
+
+        /// Store the `len <= 6` low bytes of `value` at `out_pos`, keeping the following bytes,
+        /// and advance `ahead` to describe `out[out_pos + len..][..8]`.
+        ///
+        /// # Safety
+        /// `out_len - out_pos >= 16`, `1 <= len <= 6`, and `ahead` holds `out[out_pos..][..8]`.
+        #[inline(always)]
+        unsafe fn store_short(
+            out_ptr: *mut u8,
+            out_pos: usize,
+            value: u64,
+            len: usize,
+            ahead: &mut u64,
+        ) {
+            let shift = (len * 8) as u32;
+            let mask = (1u64 << shift) - 1;
+            // SAFETY: Caller guarantees 16 writable bytes at `out_ptr.add(out_pos)`.
+            unsafe {
+                (out_ptr.add(out_pos) as *mut u64)
+                    .write_unaligned(((value & mask) | (*ahead & !mask)).to_le());
+                let next = u64::from_le((out_ptr.add(out_pos + 8) as *const u64).read_unaligned());
+                *ahead = (*ahead >> shift) | (next << (64 - shift));
+            }
+        }
 
         let mut cursor = DictionaryCursor::reset();
         let mut prev_out_pos: usize = 0;
@@ -230,12 +292,12 @@ impl LzwDecoder {
                 let entry = unsafe { *entries.get_unchecked($code as usize) };
                 let len = (entry >> 48) as usize;
                 let first = entry as u8;
+                let mut refresh = true;
                 if len <= 6 {
-                    if out_len - out_pos >= 8 {
-                        // SAFETY: `out_len - out_pos >= 8` guarantees 8 writable bytes at `out_ptr.add(out_pos)`.
-                        unsafe {
-                            (out_ptr.add(out_pos) as *mut u64).write_unaligned(entry.to_le());
-                        }
+                    if out_len - out_pos >= 16 {
+                        // SAFETY: `out_len - out_pos >= 16`, `1 <= len <= 6`, and `ahead` is valid.
+                        unsafe { store_short(out_ptr, out_pos, entry, len, &mut ahead) };
+                        refresh = false;
                     } else {
                         let avail = (out_len - out_pos).min(len);
                         let bytes = entry.to_le_bytes();
@@ -281,6 +343,9 @@ impl LzwDecoder {
                 prev_out_pos = out_pos;
                 prev_entry = entry;
                 out_pos += len;
+                if refresh {
+                    reload_ahead!();
+                }
             }};
         }
 
@@ -358,10 +423,6 @@ impl LzwDecoder {
             }
 
             if code == EOI_CODE {
-                // Scrub up to 8 bytes past `out_pos` that the previous 8-byte `write_unaligned`
-                // fast-path entry may have written (bits 48..64 carry entry length).
-                let clear_end = out_pos.saturating_add(8).min(out_len);
-                out[out_pos..clear_end].fill(0);
                 return Ok(out_pos);
             }
 
@@ -376,11 +437,10 @@ impl LzwDecoder {
                 let new_len = (prev_len as usize) + 1;
                 let new_entry = extend_entry(prev_entry, first, out_pos);
 
-                if new_len <= 6 {
-                    // SAFETY: Main loop guard guarantees `out_len - out_pos >= 16`, so 8 writable bytes exist at `out_ptr.add(out_pos)`.
-                    unsafe {
-                        (out_ptr.add(out_pos) as *mut u64).write_unaligned(new_entry.to_le());
-                    }
+                let short = new_len <= 6;
+                if short {
+                    // SAFETY: Main loop guard guarantees `out_len - out_pos >= 16`, `1 <= new_len <= 6`, and `ahead` is valid.
+                    unsafe { store_short(out_ptr, out_pos, new_entry, new_len, &mut ahead) };
                 } else if out_len - out_pos >= new_len {
                     // SAFETY: `prev_out_pos + prev_len <= out_pos` (non-overlapping) and `out_pos + prev_len + 1 <= out_len`.
                     unsafe {
@@ -414,6 +474,9 @@ impl LzwDecoder {
                 prev_out_pos = out_pos;
                 prev_entry = new_entry;
                 out_pos += new_len;
+                if !short {
+                    reload_ahead!();
+                }
                 continue;
             }
 
@@ -421,7 +484,7 @@ impl LzwDecoder {
         }
 
         // Tail loop (last <= 8 input bytes or last <= 16 output bytes)
-        while bits.has_bits(cursor.code_bits) && (!allow_prefix || out_pos < out_len) {
+        while bits.has_bits(cursor.code_bits) && (!ALLOW_PREFIX || out_pos < out_len) {
             // SAFETY: `src_ptr` is valid for `src_len` bytes and `cursor.code_bits` is in `9..=12`.
             let Some(code) =
                 (unsafe { read_code_slow(src_ptr, src_len, &mut bits, cursor.code_bits) })
@@ -429,7 +492,7 @@ impl LzwDecoder {
                 break;
             };
             if code == EOI_CODE {
-                break;
+                return Ok(out_pos);
             }
             if code == CLEAR_CODE {
                 cursor = DictionaryCursor::reset();
@@ -470,14 +533,18 @@ impl LzwDecoder {
                 prev_out_pos = out_pos;
                 prev_entry = new_entry;
                 out_pos += new_len;
+                reload_ahead!();
             } else {
                 return Err(Error::InvalidStream("out-of-range LZW code"));
             }
         }
 
-        let clear_end = out_pos.saturating_add(8).min(out_len);
-        out[out_pos..clear_end].fill(0);
-        Ok(out_pos)
+        // Input exhausted (or `out` full in prefix mode) without `EOI`.
+        if ALLOW_PREFIX {
+            Ok(out_pos)
+        } else {
+            Err(Error::MissingEoi)
+        }
     }
 }
 

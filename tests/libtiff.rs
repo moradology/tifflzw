@@ -37,7 +37,7 @@ fn libtiff_strips_and_tile() {
             .skip(skip)
             .collect();
         let mut dst = vec![0; len];
-        assert_eq!(decoder.decode(stream, &mut dst).unwrap(), len);
+        assert_eq!(decoder.decode_complete(stream, &mut dst).unwrap(), len);
         assert_eq!(dst, expected);
     }
 }
