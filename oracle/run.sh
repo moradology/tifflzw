@@ -13,4 +13,4 @@ cc -std=c11 -Wall -Wextra -Werror oracle/generate.c $(pkg-config --cflags --libs
 for f in widths runs tail; do
   cmp "$tmp/$f.lzw" "tests/fixtures/$f.lzw"
 done
-cargo test --locked --test libtiff
+cargo test --test libtiff
