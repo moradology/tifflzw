@@ -1,9 +1,14 @@
 #![doc = include_str!("../README.md")]
+#![no_std]
+#![warn(missing_docs)]
 
-use std::fmt;
+#[cfg(test)]
+extern crate std;
+
+use core::fmt;
 
 /// Error returned when decoding a TIFF LZW stream fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The LZW bitstream is malformed (e.g. out-of-range code or non-literal after CLEAR).
@@ -17,8 +22,26 @@ pub enum Error {
     },
     /// The stream ended (or was truncated) without an `EOI` code.
     ///
-    /// Only returned by [`LzwDecoder::decode_complete`].
+    /// Only returned by [`LzwDecoder::decode_complete`], [`LzwDecoder::decode_strict`] and
+    /// [`decode`].
     MissingEoi,
+    /// The caller-supplied output buffer is larger than `u32::MAX` bytes (4 GiB - 1).
+    ///
+    /// Dictionary entries store 32-bit output offsets, so larger buffers are rejected up
+    /// front. Decode into several smaller buffers instead.
+    OutputTooLarge {
+        /// Length of the rejected output buffer.
+        len: usize,
+    },
+    /// The input is too large for its bit length to be tracked.
+    ///
+    /// Bit positions are tracked in `u64`, so this cannot occur on any real platform
+    /// (including 32-bit and `wasm32`, where inputs `>= 512 MiB` are handled correctly);
+    /// it exists as a defensive guard against `len * 8` overflow.
+    InputTooLarge {
+        /// Length of the rejected input buffer.
+        len: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -32,11 +55,23 @@ impl fmt::Display for Error {
                 )
             }
             Self::MissingEoi => f.write_str("TIFF LZW stream ended without EOI code"),
+            Self::OutputTooLarge { len } => {
+                write!(
+                    f,
+                    "TIFF LZW output buffer of {len} bytes exceeds the 4 GiB - 1 limit"
+                )
+            }
+            Self::InputTooLarge { len } => {
+                write!(
+                    f,
+                    "TIFF LZW input of {len} bytes is too large to address by bit"
+                )
+            }
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 const CLEAR_CODE: u16 = 256;
 const EOI_CODE: u16 = 257;
@@ -144,13 +179,17 @@ pub struct LzwDecoder {
     entries: [u64; MAX_TABLE],
 }
 
-impl std::fmt::Debug for LzwDecoder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for LzwDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LzwDecoder").finish_non_exhaustive()
     }
 }
 
 impl LzwDecoder {
+    /// Create a decoder with a freshly initialised dictionary (the 256 literal entries).
+    ///
+    /// The decoder resets itself at the start of every `decode_*` call, so one instance can
+    /// be reused for any number of strips or tiles.
     pub fn new() -> Self {
         let mut entries = [0u64; MAX_TABLE];
         for (i, e) in entries.iter_mut().take(256).enumerate() {
@@ -164,6 +203,31 @@ impl LzwDecoder {
     /// Stops at the first of: `out` is full, an `EOI` code, or the end of `src`. A stream
     /// without `EOI` is accepted. Returns the number of bytes `n` written; `out[n..]` is left
     /// untouched, on success and on error.
+    ///
+    /// # Short output
+    ///
+    /// `Ok(n)` with `n < out.len()` is **not** an error here: it means the stream ended (via
+    /// `EOI` or running out of input) after `n` bytes. Compare `n` with the expected size if
+    /// you need a full buffer. Bytes of `out` at index `n` and beyond keep their previous
+    /// contents (the decoder never zeroes or scribbles on the tail, even though it uses
+    /// 8-byte stores internally).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidStream`] for malformed data, [`Error::OutputTooLarge`] if
+    /// `out.len() > u32::MAX`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use tifflzw::LzwDecoder;
+    /// // Codes (9 bits): CLEAR, 'A', 'B', EOI
+    /// let stream = [0x80, 0x10, 0x48, 0x50, 0x10];
+    /// let mut out = [0xEEu8; 4];
+    /// let n = LzwDecoder::new().decode_prefix(&stream, &mut out).unwrap();
+    /// assert_eq!((n, &out[..n]), (2, &b"AB"[..]));
+    /// assert_eq!(out[2], 0xEE); // tail untouched
+    /// ```
     #[inline]
     pub fn decode_prefix(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         self.decode_impl::<true>(src, out)
@@ -175,9 +239,43 @@ impl LzwDecoder {
     /// (or is truncated) before `EOI`, and [`Error::OutputOverflow`] if the decoded data does
     /// not fit in `out`. Returns the number of bytes `n` written; `out[n..]` is left untouched,
     /// on success and on error.
+    ///
+    /// `Ok(n)` may still be smaller than `out.len()` when `EOI` arrives early; check `n`
+    /// if the output size is known. [`Error::OutputTooLarge`] is returned if
+    /// `out.len() > u32::MAX`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use tifflzw::{Error, LzwDecoder};
+    /// let stream = [0x80, 0x10, 0x48, 0x50, 0x10];
+    /// let mut out = [0u8; 8];
+    /// assert_eq!(LzwDecoder::new().decode_complete(&stream, &mut out), Ok(2));
+    /// // Truncated before EOI:
+    /// assert_eq!(
+    ///     LzwDecoder::new().decode_complete(&stream[..4], &mut out),
+    ///     Err(Error::MissingEoi)
+    /// );
+    /// ```
     #[inline]
     pub fn decode_complete(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         self.decode_impl::<false>(src, out)
+    }
+
+    /// Strict decode: an alias for [`decode_complete`](Self::decode_complete).
+    ///
+    /// Requires an `EOI` code and rejects output that does not fit in `out`.
+    ///
+    /// ```
+    /// # use tifflzw::LzwDecoder;
+    /// let stream = [0x80, 0x10, 0x48, 0x50, 0x10];
+    /// let mut out = [0u8; 2];
+    /// assert_eq!(LzwDecoder::new().decode_strict(&stream, &mut out), Ok(2));
+    /// assert_eq!(&out, b"AB");
+    /// ```
+    #[inline]
+    pub fn decode_strict(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        self.decode_complete(src, out)
     }
 
     #[inline(never)]
@@ -188,15 +286,11 @@ impl LzwDecoder {
     ) -> Result<usize, Error> {
         let src_len = src.len();
         let src_ptr = src.as_ptr();
-        let mut bits = BitCursor::new(src_len).ok_or(Error::InvalidStream(
-            "LZW input buffer exceeds bit-addressable limit",
-        ))?;
+        let mut bits = BitCursor::new(src_len).ok_or(Error::InputTooLarge { len: src_len })?;
 
         let out_len = out.len();
-        if out_len > u32::MAX as usize {
-            return Err(Error::InvalidStream(
-                "LZW output buffer exceeds 4 GiB limit",
-            ));
+        if u32::try_from(out_len).is_err() {
+            return Err(Error::OutputTooLarge { len: out_len });
         }
         let excess = |got| {
             if ALLOW_PREFIX {
@@ -306,7 +400,7 @@ impl LzwDecoder {
                         let bytes = entry.to_le_bytes();
                         // SAFETY: `avail <= len <= 6 <= 8` and `out_pos + avail <= out_len`; `bytes` is on the stack so ranges do not overlap.
                         unsafe {
-                            std::ptr::copy_nonoverlapping(
+                            core::ptr::copy_nonoverlapping(
                                 bytes.as_ptr(),
                                 out_ptr.add(out_pos),
                                 avail,
@@ -320,7 +414,7 @@ impl LzwDecoder {
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
                     // SAFETY: Dictionary entry `off..off+len` was previously written before `out_pos` (non-overlapping) and `out_pos + len <= out_len`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
+                        core::ptr::copy_nonoverlapping(
                             out_ptr.add(off),
                             out_ptr.add(out_pos),
                             len,
@@ -331,7 +425,7 @@ impl LzwDecoder {
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
                     // SAFETY: Dictionary entry `off..off+avail` was previously written before `out_pos` (non-overlapping) and `out_pos + avail == out_len`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
+                        core::ptr::copy_nonoverlapping(
                             out_ptr.add(off),
                             out_ptr.add(out_pos),
                             avail,
@@ -447,7 +541,7 @@ impl LzwDecoder {
                 } else if out_len - out_pos >= new_len {
                     // SAFETY: `prev_out_pos + prev_len <= out_pos` (non-overlapping) and `out_pos + prev_len + 1 <= out_len`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
+                        core::ptr::copy_nonoverlapping(
                             out_ptr.add(prev_out_pos),
                             out_ptr.add(out_pos),
                             prev_len as usize,
@@ -459,7 +553,7 @@ impl LzwDecoder {
                     let copy_prev = avail.min(prev_len as usize);
                     // SAFETY: `prev_out_pos + copy_prev <= out_pos` (non-overlapping) and `out_pos + avail == out_len`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
+                        core::ptr::copy_nonoverlapping(
                             out_ptr.add(prev_out_pos),
                             out_ptr.add(out_pos),
                             copy_prev,
@@ -517,7 +611,7 @@ impl LzwDecoder {
                 let copy_prev = avail.min(prev_len as usize);
                 // SAFETY: `prev_out_pos + copy_prev <= out_pos` (non-overlapping) and `out_pos + avail <= out_len`.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
+                    core::ptr::copy_nonoverlapping(
                         out_ptr.add(prev_out_pos),
                         out_ptr.add(out_pos),
                         copy_prev,
@@ -549,6 +643,26 @@ impl LzwDecoder {
             Err(Error::MissingEoi)
         }
     }
+}
+
+/// One-shot strict decode using a temporary [`LzwDecoder`].
+///
+/// Equivalent to [`LzwDecoder::decode_strict`]: `src` must end with an `EOI` code
+/// ([`Error::MissingEoi`] otherwise) and the output must fit in `out`
+/// ([`Error::OutputOverflow`] otherwise). Returns the number of bytes written; `Ok(n)` with
+/// `n < out.len()` is possible if `EOI` arrives early, and `out[n..]` is left untouched.
+///
+/// This builds a 32 KiB decoder on the stack per call; reuse an [`LzwDecoder`] when
+/// decoding many strips. For lenient decoding use [`LzwDecoder::decode_prefix`].
+///
+/// ```
+/// let stream = [0x80, 0x10, 0x48, 0x50, 0x10];
+/// let mut out = [0u8; 2];
+/// assert_eq!(tifflzw::decode(&stream, &mut out), Ok(2));
+/// assert_eq!(&out, b"AB");
+/// ```
+pub fn decode(src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    LzwDecoder::new().decode_strict(src, out)
 }
 
 impl Default for LzwDecoder {

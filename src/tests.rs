@@ -1,4 +1,5 @@
 use super::*;
+use std::{string::ToString, vec, vec::Vec};
 
 /// Encode a sequence of MSB-first TIFF LZW codes at variable bit widths (9..=12).
 fn pack_lzw_codes(codes: &[(u16, u8)]) -> Vec<u8> {
@@ -778,4 +779,79 @@ fn decode_complete_requires_eoi_and_decode_prefix_does_not() {
             required: 2
         })
     ));
+}
+
+const AB_STREAM: [u8; 5] = [0x80, 0x10, 0x48, 0x50, 0x10]; // CLEAR, 'A', 'B', EOI (9-bit)
+
+#[test]
+fn one_shot_and_strict_match_complete() {
+    let mut out = [0xEE; 4];
+    assert_eq!(decode(&AB_STREAM, &mut out), Ok(2));
+    assert_eq!(out, [b'A', b'B', 0xEE, 0xEE]);
+    let mut out2 = [0xEE; 4];
+    assert_eq!(
+        LzwDecoder::new().decode_strict(&AB_STREAM, &mut out2),
+        Ok(2)
+    );
+    assert_eq!(out, out2);
+    let mut small = [0u8; 1];
+    assert_eq!(
+        decode(&AB_STREAM, &mut small),
+        Err(Error::OutputOverflow {
+            capacity: 1,
+            required: 2
+        })
+    );
+    assert_eq!(decode(&AB_STREAM[..3], &mut out), Err(Error::MissingEoi));
+}
+
+#[test]
+fn prefix_short_output_preserves_tail() {
+    let mut out = [0xEE; 8];
+    assert_eq!(LzwDecoder::new().decode_prefix(&AB_STREAM, &mut out), Ok(2));
+    assert_eq!(&out[2..], &[0xEE; 6]);
+    assert_eq!(
+        LzwDecoder::new().decode_prefix(&AB_STREAM[..3], &mut out),
+        Ok(1)
+    );
+}
+
+#[test]
+fn error_is_copy_and_core_error() {
+    fn assert_error<E: core::error::Error + Copy>() {}
+    assert_error::<Error>();
+    let e = Error::OutputTooLarge { len: 5 };
+    let f = e;
+    assert_eq!(e, f);
+}
+
+#[test]
+fn bit_cursor_handles_32bit_scale_lengths() {
+    // 512 MiB * 8 == 2^32 overflows 32-bit usize but must be exact in u64.
+    let c = BitCursor::new(512 << 20).unwrap();
+    assert_eq!(c.src_bits, 1u64 << 32);
+    let c = BitCursor::new(u32::MAX as usize).unwrap();
+    assert_eq!(c.src_bits, u64::from(u32::MAX) * 8);
+    assert!(
+        !BitCursor {
+            bit_pos: c.src_bits - 8,
+            ..c
+        }
+        .has_bits(9)
+    );
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn oversized_output_is_dedicated_error() {
+    // Lazily-mapped zeroed allocation; never touched because the length check fires first.
+    let mut big = vec![0u8; u32::MAX as usize + 1];
+    let err = LzwDecoder::new().decode_prefix(&AB_STREAM, &mut big);
+    assert_eq!(
+        err,
+        Err(Error::OutputTooLarge {
+            len: u32::MAX as usize + 1
+        })
+    );
+    assert!(err.unwrap_err().to_string().contains("exceeds"));
 }
