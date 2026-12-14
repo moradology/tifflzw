@@ -59,79 +59,188 @@ fn packed_literal_store_has_stream_byte_order() {
     assert_eq!(&dst, b"ABCDEFGHIJKLMNOP");
 }
 
+/// Independent, safe, code-at-a-time TIFF LZW reference decoder with no output limit.
+///
+/// Returns the full decoded output and the cumulative end offset after each emitted code,
+/// so the exact `OutputOverflow { required }` for any capacity can be derived.
+fn reference_lzw_decode_with_code_ends(src: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut dict: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+    dict.push(Vec::new());
+    dict.push(Vec::new());
+    let (mut out, mut ends) = (Vec::new(), Vec::new());
+    let (mut bit_pos, mut code_bits) = (0usize, 9usize);
+    let mut prev: Option<Vec<u8>> = None;
+    while bit_pos + code_bits <= src.len() * 8 {
+        let mut code = 0usize;
+        for _ in 0..code_bits {
+            code = (code << 1) | ((src[bit_pos >> 3] >> (7 - (bit_pos & 7))) & 1) as usize;
+            bit_pos += 1;
+        }
+        match code {
+            257 => break,
+            256 => {
+                dict.truncate(258);
+                code_bits = 9;
+                prev = None;
+                continue;
+            }
+            _ => {}
+        }
+        let entry = match &prev {
+            None => dict[code].clone(),
+            Some(p) => {
+                let s = if code < dict.len() {
+                    dict[code].clone()
+                } else {
+                    assert_eq!(code, dict.len(), "reference: out-of-range code");
+                    let mut s = p.clone();
+                    s.push(p[0]);
+                    s
+                };
+                if dict.len() < MAX_TABLE {
+                    let mut n = p.clone();
+                    n.push(s[0]);
+                    dict.push(n);
+                }
+                s
+            }
+        };
+        out.extend_from_slice(&entry);
+        ends.push(out.len());
+        prev = Some(entry);
+        if dict.len() == (1 << code_bits) - 1 && code_bits < 12 {
+            code_bits += 1;
+        }
+    }
+    (out, ends)
+}
+
+#[derive(Clone)]
+/// Builds TIFF LZW code sequences while tracking the decoder's dictionary size and width.
+struct CodeBuilder {
+    codes: Vec<(u16, u8)>,
+    next_code: u16,
+    width: u8,
+    have_prev: bool,
+}
+
+impl CodeBuilder {
+    fn new() -> Self {
+        Self {
+            codes: vec![(CLEAR_CODE, 9)],
+            next_code: FIRST_CODE,
+            width: 9,
+            have_prev: false,
+        }
+    }
+    fn push(&mut self, code: u16) {
+        assert!(code <= self.next_code);
+        self.codes.push((code, self.width));
+        if self.have_prev && (self.next_code as usize) < MAX_TABLE {
+            self.next_code += 1;
+        }
+        self.have_prev = true;
+        if self.next_code == (1 << self.width) - 1 && self.width < 12 {
+            self.width += 1;
+        }
+    }
+    fn finish(mut self) -> Vec<u8> {
+        self.codes.push((EOI_CODE, self.width));
+        pack_lzw_codes(&self.codes)
+    }
+}
+
 #[test]
 fn lzw_12bit_batch_long_followed_by_short_never_overflows_or_underflows() {
-    // Build a valid TIFF LZW stream that reaches 12-bit mode with a long entry (len = 36)
-    // and a short entry (len = 2), then emits [long(36), short(2), short(2), short(2)]
-    // starting right at `out_pos = out_len - 40` (inside the 4-code 12-bit batch loop).
-    // Previously, `c0` advanced `out_pos` to `out_len - 4` and `c1..c3` wrote 8 bytes
-    // unaligned past `out_len` (heap OOB write) and could underflow `out_len - out_pos`.
-    let mut codes: Vec<(u16, u8)> = Vec::new();
-    let mut width: u8 = 9;
-    let mut next_code: u16 = 258;
-    codes.push((256, width)); // CLEAR
+    // Grow a run of 'A' via KwKwK: after literal 'A', emitting `next_code` each time yields
+    // code 258 + i = "A" * (i + 2). So the code for length L is `258 + L - 2`.
+    const MAX_LONG: usize = 41;
+    let long_code = |len: usize| FIRST_CODE + (len - 2) as u16;
+    let short_code = long_code(2); // "AA"
 
-    // First emit a run of 'A' (65) to grow a long dictionary string up to length 36:
-    // code 258 = AA (len 2), 259 = AAA (len 3), ..., 292 = A*36 (len 36).
-    let mut emitted: usize = 0;
-    codes.push((65, width));
-    emitted += 1;
-    let mut long_code: u16 = 65;
-    for _ in 0..35 {
-        // Re-emit previous code to grow length by 1, then emit literal 65 to step steadily
-        codes.push((long_code, width));
-        emitted += long_code.saturating_sub(256).max(1) as usize;
-        long_code = next_code;
-        next_code += 1;
-        if next_code == (1u16 << width) - 1 && width < 12 {
-            width += 1;
-        }
+    let mut base = CodeBuilder::new();
+    base.push(b'A' as u16);
+    for len in 2..=MAX_LONG {
+        let code = base.next_code;
+        assert_eq!(code, long_code(len));
+        base.push(code);
     }
-    // Actually compute exact lengths by decoding into a generous buffer first.
-    // Fill table past 2047 so code_bits reaches 12.
-    let short_code: u16 = 258; // len 2 ("AA")
+
+    // Each long code must decode, on its own, to exactly its intended length.
+    for len in 33..=MAX_LONG {
+        let mut probe = base.codes.clone();
+        probe.push((long_code(len), base.width));
+        probe.push((EOI_CODE, base.width));
+        let (full, ends) = reference_lzw_decode_with_code_ends(&pack_lzw_codes(&probe));
+        let start = ends[ends.len() - 2];
+        assert_eq!(ends.last().unwrap() - start, len);
+        assert!(full[start..].iter().all(|&b| b == b'A'));
+        let mut out = vec![0u8; full.len()];
+        assert_eq!(
+            LzwDecoder::new().decode_complete(&pack_lzw_codes(&probe), &mut out),
+            Ok(full.len())
+        );
+        assert_eq!(out, full);
+    }
+
+    // Fill the dictionary with literals until codes are 12 bits wide.
     let mut sym: u16 = 0;
-    while width < 12 {
-        codes.push((sym & 0xFF, width));
-        emitted += 1;
+    while base.width < 12 {
+        base.push(sym & 0xFF);
         sym = sym.wrapping_add(17);
-        next_code += 1;
-        if next_code == (1u16 << width) - 1 && width < 12 {
-            width += 1;
-        }
     }
-    // Ensure we are strictly inside 12-bit mode (`width == 12`) with `prev_code != CLEAR`.
-    for _ in 0..4 {
-        codes.push((66, width));
-        emitted += 1;
-    }
-    // Now measure exact decoded length up to this prefix.
+
     let mut dec = LzwDecoder::new();
-    let mut probe = vec![0u8; emitted + 4096];
-    let mut prefix_with_eoi = codes.clone();
-    prefix_with_eoi.push((257, width));
-    let prefix_len = dec
-        .decode_prefix(&pack_lzw_codes(&prefix_with_eoi), &mut probe)
-        .unwrap();
+    // `pad` shifts the batch's alignment relative to earlier 4-code 12-bit groups, so for one
+    // of them `long` is exactly `c0` of a batch iteration entered with `out_pos + 40 <= out_len`.
+    let (lens, extras): (Vec<usize>, Vec<usize>) = if cfg!(miri) {
+        (vec![34, 36, 38, 40], (36..=44).collect())
+    } else {
+        ((33..=MAX_LONG).collect(), (0..=48).collect())
+    };
+    for pad in 0..4u16 {
+        for &len in &lens {
+            let mut b = base.clone();
+            for i in 0..pad {
+                b.push(66 + i);
+            }
+            let prefix_codes = b.codes.len();
+            b.push(long_code(len));
+            for _ in 0..3 {
+                b.push(short_code);
+            }
+            // A trailing long code exercises the overflow path after the shorts.
+            b.push(long_code(len));
+            assert_eq!(b.width, 12);
+            let stream = b.finish();
+            let (full, ends) = reference_lzw_decode_with_code_ends(&stream);
+            let batch_start = ends[prefix_codes - 2];
+            assert_eq!(ends[prefix_codes - 1] - batch_start, len);
 
-    // Append the 4-code 12-bit batch: [long_code (len 36), short_code (2), short_code (2), long_code (36)]
-    // Case A: out_len = prefix_len + 40 -> `c0` leaves 4 bytes, `c1` (len 2) leaves 2 bytes,
-    // `c2` (len 2) fills to exact `out_len`, `c3` (len 36) hits `avail = 0`.
-    // Case B: out_len = prefix_len + 39 -> `c0` leaves 3 bytes, `c1` (len 2) leaves 1 byte,
-    // `c2` (len 2) overflows by 1 byte -> must clamp & return Ok(out_len) without OOB write or underflow!
-    codes.push((long_code, 12));
-    codes.push((short_code, 12));
-    codes.push((short_code, 12));
-    codes.push((long_code, 12));
-    codes.push((257, 12)); // EOI
-    let stream = pack_lzw_codes(&codes);
+            for &extra in &extras {
+                let cap = batch_start + extra;
+                let mut out = vec![0xCDu8; cap + 8];
+                let n = dec.decode_prefix(&stream, &mut out[..cap]).unwrap();
+                let want = full.len().min(cap);
+                assert_eq!(n, want, "pad={pad} len={len} extra={extra}");
+                assert_eq!(&out[..n], &full[..n], "pad={pad} len={len} extra={extra}");
+                assert!(out[n..].iter().all(|&b| b == 0xCD), "tail clobbered");
 
-    for extra in [40usize, 39, 38, 37, 41] {
-        let mut out = vec![0xCDu8; prefix_len + extra];
-        let got = dec.decode_prefix(&stream, &mut out).unwrap();
-        assert_eq!(got, prefix_len + extra);
-        assert!(matches!(dec.decode_complete(&stream, &mut out),
-            Err(Error::OutputOverflow { capacity, required }) if capacity == out.len() && required > capacity));
+                let mut out = vec![0xCDu8; cap + 8];
+                let got = dec.decode_complete(&stream, &mut out[..cap]);
+                let expected = match ends.iter().find(|&&e| e > cap) {
+                    None => Ok(full.len()),
+                    Some(&required) => Err(Error::OutputOverflow {
+                        capacity: cap,
+                        required,
+                    }),
+                };
+                assert_eq!(got, expected, "pad={pad} len={len} extra={extra}");
+                let written = got.unwrap_or(cap);
+                assert_eq!(&out[..written], &full[..written]);
+                assert!(out[cap..].iter().all(|&b| b == 0xCD), "wrote past capacity");
+            }
+        }
     }
 }
 
