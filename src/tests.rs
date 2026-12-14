@@ -430,6 +430,8 @@ fn lzw_max_code_overflow_table_full_and_reset_never_panics() {
     assert_eq!(got, expected.len());
     assert_eq!(&out[..got], expected.as_slice());
 
+    assert_eq!(fragmented(&stream, || (7, 3)).unwrap().0, expected);
+
     // Also test truncated output when table is full.
     let trunc_len = expected.len().saturating_sub(17);
     let mut trunc_out = vec![0xCDu8; trunc_len];
@@ -693,7 +695,10 @@ mod proptests {
 
     proptest! {
         #[test]
-        fn lzw_encode_decode_roundtrip_matches_reference(data in lzw_payload_strategy()) {
+        fn lzw_encode_decode_roundtrip_matches_reference(
+            data in lzw_payload_strategy(),
+            chunks in proptest::collection::vec((1usize..=64, 1usize..=64), 1..=32),
+        ) {
             let encoded = encode_tiff_lzw(&data);
             let mut dec = LzwDecoder::new();
             let mut out = vec![0xAAu8; data.len()];
@@ -701,6 +706,10 @@ mod proptests {
                 .expect("valid TIFF LZW stream must decode");
             prop_assert_eq!(got, data.len());
             prop_assert_eq!(&out, &data);
+            let mut sizes = chunks.into_iter().cycle();
+            let (streamed, consumed) = fragmented(&encoded, || sizes.next().unwrap()).unwrap();
+            prop_assert_eq!(streamed, out);
+            prop_assert_eq!(consumed, encoded.len() - 16);
 
             let ref_out = reference_lzw_decode_single_code(&encoded, data.len().max(1))
                 .expect("reference single-code decoder must succeed");
@@ -713,6 +722,14 @@ mod proptests {
             out_len in 0usize..=512,
         ) {
             let mut dec = LzwDecoder::new();
+            // At most 227 codes fit in 256 bytes, each growing by at
+            // most one byte. Leave room for the largest possible expansion.
+            let mut complete = vec![0; 227 * 228 / 2];
+            let strict = dec.decode_complete(&src, &mut complete)
+                .map(|n| &complete[..n]);
+            let streamed = fragmented(&src, || (3, 7)).map(|(bytes, _)| bytes);
+            prop_assert_eq!(streamed.as_deref().map_err(|e| *e), strict);
+
             let mut out = vec![0x5Au8; out_len];
             match dec.decode_prefix(&src, &mut out) {
                 Ok(n) => prop_assert!(n <= out_len),
@@ -996,4 +1013,176 @@ fn bit_cursor_rejects_first_overflowing_byte_count() {
     let limit = (u64::MAX / 8) as usize;
     assert_eq!(BitCursor::new(limit).unwrap().src_bits, u64::MAX - 7);
     assert_eq!(BitCursor::new(limit + 1), None);
+}
+
+/// Reuse one output window, overwriting every published byte before resuming.
+fn fragmented(
+    src: &[u8],
+    mut sizes: impl FnMut() -> (usize, usize),
+) -> Result<(Vec<u8>, usize), Error> {
+    let mut decoder = StreamingDecoder::new();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    let mut window = [0xee; 64];
+    loop {
+        let (input, output) = sizes();
+        let end = src.len().min(pos + input);
+        let p = decoder.push(&src[pos..end], &mut window[..output])?;
+        pos += p.consumed;
+        assert!(pos <= end && p.written <= output);
+        assert!(window[p.written..].iter().all(|&b| b == 0xee));
+        out.extend_from_slice(&window[..p.written]);
+        window[..p.written].fill(0xee);
+        match p.status {
+            Status::NeedOutput => assert_eq!(p.written, output),
+            Status::NeedInput => {
+                assert_eq!(pos, end);
+                if pos == src.len() {
+                    break;
+                }
+            }
+            Status::EndOfStream => break,
+        }
+    }
+    decoder.finish(EoiPolicy::Strict)?;
+    Ok((out, pos))
+}
+
+#[test]
+fn streaming_kwkwk_clear_and_recycled_windows() {
+    // Reuse long entries across windows, then redefine 258 after CLEAR.
+    let src = unpadded_9bit(&[
+        256, 65, 258, 259, 260, 261, 262, 263, 264, 66, 264, 256, 256, 67, 68, 258, 257,
+    ]);
+    let mut expected = vec![65; 36];
+    expected.extend_from_slice(b"BAAAAAAAACDCD");
+    for i in [1, 3, 7, 64] {
+        for o in [1, 3, 7, 64] {
+            let (out, used) = fragmented(&src, || (i, o)).unwrap();
+            assert_eq!(out, expected);
+            assert_eq!(used, src.len());
+        }
+    }
+}
+
+#[test]
+fn streaming_pending_overflow_and_reset() {
+    let src = unpadded_9bit(&[256, 65, 258, 259, 257]);
+    let mut d = StreamingDecoder::default();
+    let mut row = [0; 4];
+    let p = d.push(&src, &mut row).unwrap();
+    assert_eq!(row, *b"AAAA");
+    assert_eq!(
+        p,
+        Progress {
+            consumed: 5,
+            written: 4,
+            status: Status::NeedOutput
+        }
+    );
+    for policy in [EoiPolicy::Strict, EoiPolicy::Tolerant] {
+        assert_eq!(
+            d.finish(policy),
+            Err(Error::OutputOverflow {
+                capacity: 4,
+                required: 6
+            })
+        );
+    }
+    row.fill(0);
+    let drained = d.push(&[], &mut row).unwrap();
+    assert_eq!(
+        drained,
+        Progress {
+            consumed: 0,
+            written: 2,
+            status: Status::NeedInput
+        }
+    );
+    assert_eq!(row, *b"AA\0\0");
+    assert_eq!(
+        d.push(&src[p.consumed..], &mut []).unwrap().status,
+        Status::EndOfStream
+    );
+    d.finish(EoiPolicy::Strict).unwrap();
+    assert_eq!(
+        d.push(&src, &mut row).unwrap(),
+        Progress {
+            consumed: 0,
+            written: 0,
+            status: Status::EndOfStream
+        }
+    );
+    d.reset();
+    d.push(&src, &mut row).unwrap();
+    d.reset(); // discard a partial code, pending phrase and dictionary
+    assert!(matches!(
+        d.push(&unpadded_9bit(&[258]), &mut row),
+        Err(Error::InvalidStream(_))
+    ));
+    d.reset();
+    let p = d.push(&unpadded_9bit(&[90, 257]), &mut row).unwrap();
+    assert_eq!((p.written, row[0], p.status), (1, 90, Status::EndOfStream));
+}
+
+#[test]
+fn streaming_exact_horizon_and_overlong_input() {
+    for next in [257, 66, 300] {
+        let src = unpadded_9bit(&[256, 65, next, 257]);
+        let mut d = StreamingDecoder::new();
+        let mut row = [0];
+        let p = d.push(&src, &mut row).unwrap();
+        assert_eq!((p.consumed, p.status, row), (3, Status::NeedOutput, [65]));
+        let probe = d.push(&src[p.consumed..], &mut []);
+        let whole = LzwDecoder::new().decode_complete_tolerant(&src, &mut row);
+        match next {
+            257 => {
+                let end = probe.unwrap();
+                assert_eq!((end.status, end.consumed), (Status::EndOfStream, 1));
+                assert_eq!(whole, Ok(1));
+            }
+            66 => {
+                assert_eq!(probe.unwrap().status, Status::NeedOutput);
+                assert_eq!(
+                    whole,
+                    Err(Error::OutputOverflow {
+                        capacity: 1,
+                        required: 2
+                    })
+                );
+                assert_eq!(d.finish(EoiPolicy::Tolerant), whole.map(|_| ()));
+            }
+            _ => {
+                assert!(matches!(probe, Err(Error::InvalidStream(_))));
+                assert_eq!(probe.map(|p| p.written), whole);
+            }
+        }
+    }
+}
+
+#[test]
+fn streaming_missing_eoi_and_tolerant_complete() {
+    let src = unpadded_9bit(&[256, 65, 258, 256]);
+    let mut out = [0xee; 8];
+    let mut d = StreamingDecoder::new();
+    let p = d.push(&src, &mut out).unwrap();
+    assert_eq!((p.written, p.status), (3, Status::NeedInput));
+    assert_eq!(d.finish(EoiPolicy::Strict), Err(Error::MissingEoi));
+    assert_eq!(d.finish(EoiPolicy::Tolerant), Ok(()));
+    let mut block = LzwDecoder::new();
+    assert_eq!(
+        block.decode_complete(&src, &mut out),
+        Err(Error::MissingEoi)
+    );
+    out.fill(0xee);
+    assert_eq!(block.decode_complete_tolerant(&src, &mut out), Ok(3));
+    assert_eq!(out, [65, 65, 65, 0xee, 0xee, 0xee, 0xee, 0xee]);
+    assert_eq!(block.decode_complete_tolerant(&src, &mut out[..3]), Ok(3));
+    assert_eq!(
+        block.decode_complete_tolerant(&src, &mut out[..2]),
+        Err(Error::OutputOverflow {
+            capacity: 2,
+            required: 3
+        })
+    );
 }
