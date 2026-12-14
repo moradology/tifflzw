@@ -7,6 +7,9 @@ extern crate std;
 
 use core::fmt;
 
+mod streaming;
+pub use streaming::{EoiPolicy, Progress, Status, StreamingDecoder};
+
 /// Error returned when decoding a TIFF LZW stream fails.
 ///
 /// Include a wildcard arm when matching errors because future releases may add variants.
@@ -154,7 +157,7 @@ impl DictionaryCursor {
     }
 
     #[inline(always)]
-    fn insert<const GROW_WIDTH: bool>(&mut self, entries: &mut [u64; MAX_TABLE], entry: u64) {
+    fn insert<const GROW_WIDTH: bool, T>(&mut self, entries: &mut [T; MAX_TABLE], entry: T) {
         entries[self.next_code as usize] = entry;
         self.next_code += 1;
         if GROW_WIDTH && self.next_code == self.max_code && self.code_bits < 12 {
@@ -241,7 +244,7 @@ impl LzwDecoder {
     /// ```
     #[inline]
     pub fn decode_prefix(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        self.decode_impl::<true>(src, out)
+        self.decode_impl::<true, true>(src, out)
     }
 
     /// Decode a complete TIFF MSB-first (early-change) LZW stream into `out`.
@@ -270,7 +273,17 @@ impl LzwDecoder {
     /// ```
     #[inline]
     pub fn decode(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        self.decode_impl::<false>(src, out)
+        self.decode_impl::<false, false>(src, out)
+    }
+
+    /// Decode the entire stream in one pass, accepting input exhaustion without EOI.
+    ///
+    /// As in [`Self::decode_complete`], malformed codes and output overflow are errors,
+    /// even after the buffer fills. A partial final code is ignored. Check the returned
+    /// length against the expected size because truncation can look like a missing EOI.
+    #[inline]
+    pub fn decode_complete_tolerant(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        self.decode_impl::<false, true>(src, out)
     }
 
     /// Alias for [`Self::decode`].
@@ -296,7 +309,7 @@ impl LzwDecoder {
     }
 
     #[inline(never)]
-    fn decode_impl<const ALLOW_PREFIX: bool>(
+    fn decode_impl<const ALLOW_PREFIX: bool, const ALLOW_MISSING_EOI: bool>(
         &mut self,
         src: &[u8],
         out: &mut [u8],
@@ -452,7 +465,7 @@ impl LzwDecoder {
                 }
                 if $insert_table && (cursor.next_code as usize) < MAX_TABLE {
                     let new_entry = extend_entry(prev_entry, first, prev_out_pos);
-                    cursor.insert::<$variable_width>(entries, new_entry);
+                    cursor.insert::<$variable_width, _>(entries, new_entry);
                 }
                 prev_out_pos = out_pos;
                 prev_entry = entry;
@@ -583,7 +596,7 @@ impl LzwDecoder {
                 }
 
                 if (cursor.next_code as usize) < MAX_TABLE {
-                    cursor.insert::<true>(entries, new_entry);
+                    cursor.insert::<true, _>(entries, new_entry);
                 }
                 prev_out_pos = out_pos;
                 prev_entry = new_entry;
@@ -642,7 +655,7 @@ impl LzwDecoder {
                 }
                 let new_entry = extend_entry(prev_entry, first, out_pos);
                 if (cursor.next_code as usize) < MAX_TABLE {
-                    cursor.insert::<true>(entries, new_entry);
+                    cursor.insert::<true, _>(entries, new_entry);
                 }
                 prev_out_pos = out_pos;
                 prev_entry = new_entry;
@@ -654,7 +667,7 @@ impl LzwDecoder {
         }
 
         // Input exhausted (or `out` full in prefix mode) without `EOI`.
-        if ALLOW_PREFIX {
+        if ALLOW_MISSING_EOI {
             Ok(out_pos)
         } else {
             Err(Error::MissingEoi)

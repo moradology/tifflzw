@@ -3,8 +3,8 @@
 A TIFF LZW decoder in Rust with no runtime dependencies. It decodes the LZW variant
 TIFF uses (compression tag 5): MSB-first bit order, early-change code widths from 9
 to 12 bits, and `CLEAR` (256) and `EOI` (257) codes. The decoder writes straight into
-a buffer you provide and does not allocate. It returns an error on malformed or
-truncated input and does not panic. Its output is checked byte for byte against
+a buffer you provide and does not allocate. Strict decoding rejects malformed codes and
+missing EOI. Its output is checked byte for byte against
 pinned libtiff.
 
 ## Example
@@ -47,14 +47,49 @@ Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 | `tifflzw::decode(src, out)` | One-shot strict decode using a temporary decoder. |
 | `LzwDecoder::decode(src, out)` | Decodes a whole stream and returns the number of bytes written. Requires an `EOI` code: returns `Error::MissingEoi` if the input ends first, and `Error::OutputOverflow` if the data does not fit in `out`. |
 | `LzwDecoder::decode_prefix(src, out)` | Decodes until `out` is full, an `EOI` code, or the end of the input, whichever comes first, and returns the number of bytes written. A missing `EOI` is not an error. |
+| `LzwDecoder::decode_complete_tolerant(src, out)` | Checks the entire stream for malformed codes and overflow in one pass. Returns the written length even if EOI is missing. |
+| `StreamingDecoder` | Resumable decoder for fragmented input and reusable output windows. |
 | `Error` | A non-exhaustive enum implementing `Copy`, `Display` and `core::error::Error`. |
 
 `decode_complete` and `decode_strict` are aliases for `LzwDecoder::decode`.
-All entry points can return `Ok(n)` with `n < out.len()`. Check `n` if you expect
+Whole-block methods can return `Ok(n)` with `n < out.len()`. Check `n` if you expect
 a particular decoded size. Even with 8-byte stores, the decoder preserves
 `out[n..]` and never zeroes the tail. Output buffers larger than `u32::MAX` bytes
 return `Error::OutputTooLarge`. Input lengths whose bit count
 exceeds `u64::MAX` return `Error::InputTooLarge`.
+
+## Streaming into reusable rows
+
+Pass only the unconsumed input to the next call. Once a row fills, you can
+reverse its predictor or recycle it immediately. The decoder keeps its own
+dictionary and pending phrase in about 20 KiB of inline storage.
+
+```rust
+use tifflzw::{EoiPolicy, Error, Status, StreamingDecoder};
+
+let mut src = &[0x80, 0x10, 0x60, 0x50, 0x38, 0x08][..];
+let mut decoder = StreamingDecoder::new();
+let mut row = [0; 2];
+for _ in 0..3 {
+    let p = decoder.push(src, &mut row)?;
+    src = &src[p.consumed..];
+    assert_eq!(p.written, row.len());
+    assert_eq!(&row, b"AA");
+    row.fill(0);
+}
+// Check for extra output after the last expected row.
+let p = decoder.push(src, &mut [])?;
+assert_eq!(p.status, Status::EndOfStream);
+decoder.finish(EoiPolicy::Strict)?;
+# Ok::<(), Error>(())
+```
+
+With fragmented input, `NeedInput` means to keep filling the current row
+with the next input chunk. At input exhaustion call `finish` after draining
+any pending output. `NeedOutput` on an empty output slice indicates excess
+data. Both policies reject pending output. `EoiPolicy::Tolerant` accepts
+a missing EOI and any partial final code, so verify the decoded length.
+Use `reset()` before the next strip or tile.
 
 ## Properties
 
