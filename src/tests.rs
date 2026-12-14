@@ -554,7 +554,7 @@ fn lzw_12bit_batch_path_matches_single_code_reference() {
     assert_eq!(got_exact, expected.len());
     assert_eq!(out_exact, expected);
 
-    // Generous buffer size (also verifies trailing 8-byte scrub leaves decoded prefix intact)
+    // Generous buffer size exercises the 8-byte stores.
     let mut out_large = vec![0xCDu8; expected.len() + 64];
     let got_large = dec.decode_prefix(&stream, &mut out_large).unwrap();
     assert_eq!(got_large, expected.len());
@@ -963,4 +963,37 @@ fn oversized_output_is_dedicated_error() {
         })
     );
     assert!(err.unwrap_err().to_string().contains("exceeds"));
+}
+
+#[test]
+fn strict_decode_requires_room_for_each_phrase_and_eoi() {
+    // CLEAR, A, AA, AAA, EOI
+    let stream = [0x80, 0x10, 0x60, 0x50, 0x38, 0x08];
+    let mut dec = LzwDecoder::new();
+    for (capacity, required) in [1, 3, 3, 6, 6, 6].into_iter().enumerate() {
+        let mut out = [0; 6];
+        let dst = &mut out[..capacity];
+        let overflow = Err(Error::OutputOverflow { capacity, required });
+        assert_eq!(dec.decode(&stream, dst), overflow);
+        assert_eq!(decode(&stream, dst), overflow);
+        dst.fill(0);
+        assert_eq!(dec.decode_prefix(&stream, dst), Ok(capacity));
+        assert_eq!(dst, &b"AAAAAA"[..capacity]);
+    }
+
+    let mut out = [0; 6];
+    let truncated = &stream[..5];
+    assert_eq!(dec.decode(truncated, &mut out), Err(Error::MissingEoi));
+    assert_eq!(decode(truncated, &mut out), Err(Error::MissingEoi));
+    assert_eq!(dec.decode_prefix(truncated, &mut out), Ok(6));
+    assert_eq!(dec.decode(&stream, &mut out), Ok(6));
+    assert_eq!(&out, b"AAAAAA");
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn bit_cursor_rejects_first_overflowing_byte_count() {
+    let limit = (u64::MAX / 8) as usize;
+    assert_eq!(BitCursor::new(limit).unwrap().src_bits, u64::MAX - 7);
+    assert_eq!(BitCursor::new(limit + 1), None);
 }
