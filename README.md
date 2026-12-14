@@ -7,6 +7,38 @@ a buffer you provide and does not allocate. It returns an error on malformed or
 truncated input and does not panic. Its output is checked byte for byte against
 pinned libtiff.
 
+## Example
+
+Decode strips or tiles with one reusable decoder. Each call writes into a buffer you own,
+so nothing is allocated.
+
+```rust
+use tifflzw::{Error, LzwDecoder};
+
+fn decode_all(strips: &[&[u8]], strip_len: usize) -> Result<Vec<u8>, Error> {
+    let mut dec = LzwDecoder::new(); // one decoder, reused for every strip
+    let mut image = vec![0u8; strips.len() * strip_len];
+    for (strip, out) in strips.iter().zip(image.chunks_mut(strip_len)) {
+        dec.decode_complete(strip, out)?;
+    }
+    Ok(image)
+}
+
+// CLEAR (256), 'A', code 258 ("AA"), code 259 ("AAA"), EOI (257) -> "AAAAAA"
+let strip = [0x80, 0x10, 0x60, 0x50, 0x38, 0x08];
+let image = decode_all(&[&strip, &strip], 6)?;
+assert_eq!(image, b"AAAAAAAAAAAA");
+# Ok::<(), Error>(())
+```
+
+## Why tifflzw
+
+- **Zero heap allocations.** The 32 KiB dictionary lives inside `LzwDecoder`, and output goes
+  straight into your buffer.
+- **Fast.** The dictionary fits in L1 cache, and short strings are emitted with a single
+  8-byte store. It is designed for higher throughput than general-purpose LZW crates such as
+  [`weezl`](https://crates.io/crates/weezl) on TIFF data (no benchmark numbers are published here yet).
+
 Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
 ```rust
@@ -60,14 +92,6 @@ returned length, and on error they never write past the last decoded byte.
   resets, a strip of repeated runs, and a short final strip. Both the compressed
   fixtures and the decoded bytes must match exactly. To replay the checked-in fixtures
   offline, run `cargo test --locked --test libtiff`.
-
-## Release verification
-
-Before tagging, run the [oracle workflow](https://github.com/moradology/tifflzw/actions/workflows/oracle.yml)
-manually on the candidate revision. Then check that the **Verify release candidate**
-job passed on that commit and on its `v*` tag before publishing. That job fails unless
-the libtiff comparison passed, and it runs `cargo publish --dry-run`. It does not
-publish.
 
 ## License
 
