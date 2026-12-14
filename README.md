@@ -16,8 +16,16 @@ let mut dec = LzwDecoder::new();
 let mut out = [0u8; 4];
 // CLEAR (256), literal 0x41, EOI (257)
 let stream = [0x80, 0x10, 0x60, 0x20];
-let n = dec.decode(&stream, &mut out).unwrap();
+let n = dec.decode_complete(&stream, &mut out).unwrap();
 assert_eq!(&out[..n], b"A");
+// Bytes past the decoded length are never modified.
+assert_eq!(&out[n..], &[0, 0, 0]);
+
+// `decode_prefix` stops once `out` is full; `decode_complete` rejects the overflow.
+let mut one = [0u8; 1];
+let stream = [0x80, 0x10, 0x48, 0x50, 0x10]; // CLEAR, 'A', 'B', EOI
+assert_eq!(dec.decode_prefix(&stream, &mut one), Ok(1));
+assert!(dec.decode_complete(&stream, &mut one).is_err());
 ```
 
 ## API
@@ -25,11 +33,12 @@ assert_eq!(&out[..n], b"A");
 | Item | Description |
 | --- | --- |
 | `LzwDecoder` | Reusable decoder state: a 32 KiB dictionary table, held inline. `new()` / `Default`. |
-| `LzwDecoder::decode(src, out)` | Decodes into `out` and returns the number of bytes written. Stops when `out` is full. |
-| `LzwDecoder::decode_into(src, out, allow_prefix)` | Same as `decode`, but with `allow_prefix = false` it returns `Error::OutputOverflow` when the stream produces more data than `out` can hold. |
-| `Error` | `InvalidStream(&'static str)` or `OutputOverflow { capacity, required }`. Implements `Display` and `std::error::Error`. |
+| `LzwDecoder::decode_complete(src, out)` | Decodes a whole stream and returns the number of bytes written. Requires an `EOI` code: returns `Error::MissingEoi` if the input ends first, and `Error::OutputOverflow` if the data does not fit in `out`. |
+| `LzwDecoder::decode_prefix(src, out)` | Decodes until `out` is full, an `EOI` code, or the end of the input, whichever comes first, and returns the number of bytes written. A missing `EOI` is not an error. |
+| `Error` | `#[non_exhaustive]`: `InvalidStream(&'static str)`, `OutputOverflow { capacity, required }` or `MissingEoi`. Implements `Display` and `std::error::Error`. |
 
-`out` can be at most `u32::MAX` bytes.
+`out` can be at most `u32::MAX` bytes. Both methods leave `out[n..]` unmodified, where `n` is the
+returned length, and on error they never write past the last decoded byte.
 
 ## Properties
 
@@ -38,7 +47,7 @@ assert_eq!(&out[..n], b"A");
 | Dependencies | None (`proptest` is a dev-dependency only) |
 | Cargo features | None |
 | `std` | Required (`std::error::Error`, `std::fmt`) |
-| `unsafe` | 14 sites in `src/lib.rs`, all inside the decode loop: one `unsafe fn` (tail code reader) and 13 `unsafe` blocks for unchecked table loads, unaligned 8-byte source reads and `copy_nonoverlapping` output writes. |
+| `unsafe` | 17 sites in `src/lib.rs`, all inside the decode loop: two `unsafe fn`s (tail code reader, short-phrase store) and 15 `unsafe` blocks for unchecked table loads, unaligned 8-byte source and output reads, and output writes. |
 | Targets | 64-bit and 32-bit targets, including `wasm32-unknown-unknown` (checked in CI). Bit positions are tracked as `u64`, so they do not overflow on 32-bit targets. |
 | MSRV | Rust 1.88 |
 

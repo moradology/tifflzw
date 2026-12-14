@@ -27,12 +27,12 @@ fn full_output_allows_control_codes_and_counts_a_dictionary_phrase() {
     let mut dec = LzwDecoder::new();
     let mut out = [0; 1];
     assert_eq!(
-        dec.decode_into(&stream(&[65, CLEAR_CODE, EOI_CODE]), &mut out, false)
+        dec.decode_complete(&stream(&[65, CLEAR_CODE, EOI_CODE]), &mut out)
             .unwrap(),
         1
     );
     assert!(matches!(
-        dec.decode_into(&stream(&[65, FIRST_CODE, EOI_CODE]), &mut out, false),
+        dec.decode_complete(&stream(&[65, FIRST_CODE, EOI_CODE]), &mut out),
         Err(Error::OutputOverflow {
             capacity: 1,
             required: 3
@@ -51,7 +51,7 @@ fn packed_literal_store_has_stream_byte_order() {
     let mut dst = [0; 16];
     assert_eq!(
         LzwDecoder::new()
-            .decode(&pack_lzw_codes(&codes), &mut dst)
+            .decode_prefix(&pack_lzw_codes(&codes), &mut dst)
             .unwrap(),
         16
     );
@@ -110,7 +110,7 @@ fn lzw_12bit_batch_long_followed_by_short_never_overflows_or_underflows() {
     let mut prefix_with_eoi = codes.clone();
     prefix_with_eoi.push((257, width));
     let prefix_len = dec
-        .decode(&pack_lzw_codes(&prefix_with_eoi), &mut probe)
+        .decode_prefix(&pack_lzw_codes(&prefix_with_eoi), &mut probe)
         .unwrap();
 
     // Append the 4-code 12-bit batch: [long_code (len 36), short_code (2), short_code (2), long_code (36)]
@@ -127,9 +127,9 @@ fn lzw_12bit_batch_long_followed_by_short_never_overflows_or_underflows() {
 
     for extra in [40usize, 39, 38, 37, 41] {
         let mut out = vec![0xCDu8; prefix_len + extra];
-        let got = dec.decode(&stream, &mut out).unwrap();
+        let got = dec.decode_prefix(&stream, &mut out).unwrap();
         assert_eq!(got, prefix_len + extra);
-        assert!(matches!(dec.decode_into(&stream, &mut out, false),
+        assert!(matches!(dec.decode_complete(&stream, &mut out),
             Err(Error::OutputOverflow { capacity, required }) if capacity == out.len() && required > capacity));
     }
 }
@@ -223,7 +223,7 @@ fn lzw_hostile_truncated_corrupt_all_zero_and_all_ff_streams_never_panic_or_oob(
     for src in &truncated_cases {
         for &out_len in &out_sizes {
             let mut out = vec![0xAAu8; out_len];
-            match dec.decode(src, &mut out) {
+            match dec.decode_prefix(src, &mut out) {
                 Ok(n) => assert!(n <= out_len, "decoded len {n} exceeded out_len {out_len}"),
                 Err(Error::InvalidStream(_)) => {}
                 Err(other) => panic!("unexpected error variant: {other:?}"),
@@ -237,7 +237,7 @@ fn lzw_hostile_truncated_corrupt_all_zero_and_all_ff_streams_never_panic_or_oob(
             let src = vec![fill; src_len];
             for &out_len in &out_sizes {
                 let mut out = vec![0x55u8; out_len];
-                match dec.decode(&src, &mut out) {
+                match dec.decode_prefix(&src, &mut out) {
                     Ok(n) => assert!(n <= out_len),
                     Err(Error::InvalidStream(_)) => {}
                     Err(other) => panic!("unexpected error variant: {other:?}"),
@@ -260,7 +260,7 @@ fn lzw_hostile_truncated_corrupt_all_zero_and_all_ff_streams_never_panic_or_oob(
         // With room past any valid prefix literals, the corrupt code must be reached and rejected.
         for &out_len in &[8usize, 32, 256] {
             let mut out = vec![0u8; out_len];
-            let res = dec.decode(src, &mut out);
+            let res = dec.decode_prefix(src, &mut out);
             assert!(
                 matches!(res, Err(Error::InvalidStream(_))),
                 "expected Lzw error for corrupt stream with out_len={out_len}, got {res:?}"
@@ -268,7 +268,7 @@ fn lzw_hostile_truncated_corrupt_all_zero_and_all_ff_streams_never_panic_or_oob(
         }
         // With tiny output buffer (1 byte), decoder either stops cleanly at out_len or rejects.
         let mut tiny = [0u8; 1];
-        match dec.decode(src, &mut tiny) {
+        match dec.decode_prefix(src, &mut tiny) {
             Ok(n) => assert!(n <= 1),
             Err(Error::InvalidStream(_)) => {}
             Err(other) => panic!("unexpected error variant: {other:?}"),
@@ -316,14 +316,14 @@ fn lzw_max_code_overflow_table_full_and_reset_never_panics() {
 
     let mut dec = LzwDecoder::new();
     let mut out = vec![0xCDu8; expected.len() + 64];
-    let got = dec.decode(&stream, &mut out).unwrap();
+    let got = dec.decode_prefix(&stream, &mut out).unwrap();
     assert_eq!(got, expected.len());
     assert_eq!(&out[..got], expected.as_slice());
 
     // Also test truncated output when table is full.
     let trunc_len = expected.len().saturating_sub(17);
     let mut trunc_out = vec![0xCDu8; trunc_len];
-    let got_trunc = dec.decode(&stream, &mut trunc_out).unwrap();
+    let got_trunc = dec.decode_prefix(&stream, &mut trunc_out).unwrap();
     assert_eq!(got_trunc, trunc_len);
     assert_eq!(trunc_out.as_slice(), &expected[..trunc_len]);
 }
@@ -353,7 +353,7 @@ fn lzw_deterministic_pseudorandom_streams_never_panic_or_oob() {
         }
         for &out_len in &[0usize, 1, 7, 16, 40, 256, 2048] {
             let mut out = vec![0xEEu8; out_len];
-            match dec.decode(&src, &mut out) {
+            match dec.decode_prefix(&src, &mut out) {
                 Ok(n) => assert!(n <= out_len, "case={case} n={n} > out_len={out_len}"),
                 Err(Error::InvalidStream(_)) => {}
                 Err(other) => panic!("case={case} unexpected error: {other:?}"),
@@ -440,13 +440,13 @@ fn lzw_12bit_batch_path_matches_single_code_reference() {
     let mut dec = LzwDecoder::new();
     // Exact buffer size
     let mut out_exact = vec![0xABu8; expected.len()];
-    let got_exact = dec.decode_into(&stream, &mut out_exact, false).unwrap();
+    let got_exact = dec.decode_complete(&stream, &mut out_exact).unwrap();
     assert_eq!(got_exact, expected.len());
     assert_eq!(out_exact, expected);
 
     // Generous buffer size (also verifies trailing 8-byte scrub leaves decoded prefix intact)
     let mut out_large = vec![0xCDu8; expected.len() + 64];
-    let got_large = dec.decode(&stream, &mut out_large).unwrap();
+    let got_large = dec.decode_prefix(&stream, &mut out_large).unwrap();
     assert_eq!(got_large, expected.len());
     assert_eq!(&out_large[..got_large], expected.as_slice());
 
@@ -462,7 +462,7 @@ fn lzw_12bit_batch_path_matches_single_code_reference() {
         expected.len() - 1,
     ] {
         let mut out_trunc = vec![0xEFu8; trunc];
-        let got_trunc = dec.decode(&stream, &mut out_trunc).unwrap();
+        let got_trunc = dec.decode_prefix(&stream, &mut out_trunc).unwrap();
         assert_eq!(got_trunc, trunc);
         assert_eq!(out_trunc.as_slice(), &expected[..trunc]);
     }
@@ -535,7 +535,7 @@ fn lzw_encoder_eoi_width_bump_at_bit_width_boundaries_and_12bit() {
         let encoded = encode_tiff_lzw(payload);
         let mut out = vec![0xAAu8; payload.len()];
         let got = dec
-            .decode_into(&encoded, &mut out, false)
+            .decode_complete(&encoded, &mut out)
             .unwrap_or_else(|e| panic!("len={} failed: {e:?}", payload.len()));
         assert_eq!(got, payload.len());
         assert_eq!(out.as_slice(), payload, "len={} mismatch", payload.len());
@@ -587,7 +587,7 @@ mod proptests {
             let encoded = encode_tiff_lzw(&data);
             let mut dec = LzwDecoder::new();
             let mut out = vec![0xAAu8; data.len()];
-            let got = dec.decode_into(&encoded, &mut out, false)
+            let got = dec.decode_complete(&encoded, &mut out)
                 .expect("valid TIFF LZW stream must decode");
             prop_assert_eq!(got, data.len());
             prop_assert_eq!(&out, &data);
@@ -604,7 +604,7 @@ mod proptests {
         ) {
             let mut dec = LzwDecoder::new();
             let mut out = vec![0x5Au8; out_len];
-            match dec.decode(&src, &mut out) {
+            match dec.decode_prefix(&src, &mut out) {
                 Ok(n) => prop_assert!(n <= out_len),
                 Err(Error::InvalidStream(_)) => {}
                 Err(other) => prop_assert!(false, "unexpected error: {other:?}"),
@@ -653,4 +653,129 @@ fn bit_cursor_handles_512mib_and_32bit_boundaries_without_overflow() {
     // On 64-bit targets, `usize::MAX * 8` overflows `u64` and must return `None` cleanly.
     #[cfg(target_pointer_width = "64")]
     assert!(BitCursor::new(usize::MAX).is_none());
+}
+
+/// Run both decode modes into sentinel-filled buffers and check `out[n..]` (or, on error,
+/// everything past the reference prefix) is never modified.
+/// Pack 9-bit codes without the 16 trailing zero bytes `pack_lzw_codes` appends.
+fn unpadded_9bit(codes: &[u16]) -> Vec<u8> {
+    let mut v = pack_lzw_codes(&codes.iter().map(|&c| (c, 9)).collect::<Vec<_>>());
+    v.truncate(v.len() - 16);
+    v
+}
+
+fn assert_tail_preserved(src: &[u8], out_len: usize) {
+    const SENTINEL: u8 = 0xA5;
+    let reference = reference_lzw_decode_single_code(src, out_len).ok();
+    for complete in [false, true] {
+        let mut dec = LzwDecoder::new();
+        let mut out = vec![SENTINEL; out_len];
+        let res = if complete {
+            dec.decode_complete(src, &mut out)
+        } else {
+            dec.decode_prefix(src, &mut out)
+        };
+        let n = match res {
+            Ok(n) => {
+                if let Some(r) = &reference {
+                    assert_eq!(&out[..n], &r[..n], "complete={complete}");
+                }
+                n
+            }
+            // On error, nothing past the last byte written may differ from the sentinel or the
+            // decoded data; find the decoded prefix by trimming trailing sentinels.
+            Err(_) => out
+                .iter()
+                .rposition(|&b| b != SENTINEL)
+                .map_or(0, |i| i + 1),
+        };
+        assert!(
+            out[n..].iter().all(|&b| b == SENTINEL),
+            "complete={complete} out_len={out_len} n={n}: tail clobbered: {:?}",
+            &out[n..out_len.min(n + 16)]
+        );
+    }
+}
+
+#[test]
+fn tail_past_decoded_length_is_preserved() {
+    let s9 = unpadded_9bit;
+    // Empty input.
+    for out_len in [0, 1, 8, 64] {
+        assert_tail_preserved(&[], out_len);
+    }
+    // Immediate EOI, with and without a leading CLEAR.
+    for out_len in [0, 1, 7, 8, 9, 64] {
+        assert_tail_preserved(&s9(&[EOI_CODE]), out_len);
+        assert_tail_preserved(&s9(&[CLEAR_CODE, EOI_CODE]), out_len);
+    }
+    // Short phrases (the 8-byte store path) followed by EOI, into oversized buffers.
+    let short = s9(&[
+        CLEAR_CODE,
+        65,
+        66,
+        FIRST_CODE,
+        FIRST_CODE + 1,
+        FIRST_CODE + 2,
+        EOI_CODE,
+    ]);
+    // Error paths: out-of-range code and non-literal after CLEAR, both after short phrases.
+    let bad_code = s9(&[CLEAR_CODE, 65, 66, FIRST_CODE, 500]);
+    let bad_first = s9(&[CLEAR_CODE, 65, 66, CLEAR_CODE, FIRST_CODE]);
+    // Truncated (no EOI).
+    let truncated = s9(&[CLEAR_CODE, 65, 66, FIRST_CODE, FIRST_CODE + 1]);
+    for out_len in [1, 2, 5, 8, 15, 16, 17, 24, 64, 4096] {
+        for src in [&short, &bad_code, &bad_first, &truncated] {
+            assert_tail_preserved(src, out_len);
+        }
+    }
+    // Long 12-bit streams with oversized, exact and undersized buffers.
+    let payload: Vec<u8> = (0..20_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 29) as u8)
+        .collect();
+    let encoded = encode_tiff_lzw(&payload);
+    for out_len in [
+        payload.len() + 64,
+        payload.len(),
+        payload.len() - 3,
+        1000,
+        41,
+    ] {
+        assert_tail_preserved(&encoded, out_len);
+    }
+    // Same stream with a corrupted byte (error path mid-stream).
+    let mut corrupt = encoded.clone();
+    let mid = corrupt.len() / 2;
+    corrupt[mid] ^= 0xFF;
+    assert_tail_preserved(&corrupt, payload.len() + 64);
+}
+
+#[test]
+fn decode_complete_requires_eoi_and_decode_prefix_does_not() {
+    let s9 = unpadded_9bit;
+    let mut dec = LzwDecoder::new();
+    let mut out = [0u8; 16];
+    let no_eoi = s9(&[CLEAR_CODE, 65, 66]);
+    assert_eq!(dec.decode_prefix(&no_eoi, &mut out), Ok(2));
+    assert_eq!(
+        dec.decode_complete(&no_eoi, &mut out),
+        Err(Error::MissingEoi)
+    );
+    assert_eq!(dec.decode_complete(&[], &mut out), Err(Error::MissingEoi));
+    assert_eq!(dec.decode_prefix(&[], &mut out), Ok(0));
+    // A truncated (partial) final code is also missing EOI.
+    let full = s9(&[CLEAR_CODE, 65, 66, EOI_CODE]);
+    let cut = &full[..full.len() - 1];
+    assert_eq!(dec.decode_complete(cut, &mut out), Err(Error::MissingEoi));
+    assert_eq!(dec.decode_complete(&full, &mut out), Ok(2));
+    // Output overflow: prefix stops at capacity, complete rejects.
+    let mut one = [0u8; 1];
+    assert_eq!(dec.decode_prefix(&full, &mut one), Ok(1));
+    assert!(matches!(
+        dec.decode_complete(&full, &mut one),
+        Err(Error::OutputOverflow {
+            capacity: 1,
+            required: 2
+        })
+    ));
 }
