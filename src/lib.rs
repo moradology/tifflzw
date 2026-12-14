@@ -8,6 +8,18 @@ extern crate std;
 use core::fmt;
 
 /// Error returned when decoding a TIFF LZW stream fails.
+///
+/// Include a wildcard arm when matching errors because future releases may add variants.
+///
+/// ```compile_fail,E0004
+/// use tifflzw::Error;
+/// fn handle(error: Error) {
+///     match error {
+///         Error::InvalidStream(_) | Error::OutputOverflow { .. } | Error::MissingEoi
+///         | Error::OutputTooLarge { .. } | Error::InputTooLarge { .. } => {}
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -22,8 +34,7 @@ pub enum Error {
     },
     /// The stream ended (or was truncated) without an `EOI` code.
     ///
-    /// Only returned by [`LzwDecoder::decode_complete`], [`LzwDecoder::decode_strict`] and
-    /// [`decode`].
+    /// Returned by [`decode`], [`LzwDecoder::decode`] and its strict aliases.
     MissingEoi,
     /// The caller-supplied output buffer is larger than `u32::MAX` bytes (4 GiB - 1).
     ///
@@ -188,7 +199,7 @@ impl fmt::Debug for LzwDecoder {
 impl LzwDecoder {
     /// Create a decoder with a freshly initialised dictionary (the 256 literal entries).
     ///
-    /// The decoder resets itself at the start of every `decode_*` call, so one instance can
+    /// The decoder resets itself at the start of every decode call, so one instance can
     /// be reused for any number of strips or tiles.
     pub fn new() -> Self {
         let mut entries = [0u64; MAX_TABLE];
@@ -250,19 +261,25 @@ impl LzwDecoder {
     /// # use tifflzw::{Error, LzwDecoder};
     /// let stream = [0x80, 0x10, 0x48, 0x50, 0x10];
     /// let mut out = [0u8; 8];
-    /// assert_eq!(LzwDecoder::new().decode_complete(&stream, &mut out), Ok(2));
+    /// assert_eq!(LzwDecoder::new().decode(&stream, &mut out), Ok(2));
     /// // Truncated before EOI:
     /// assert_eq!(
-    ///     LzwDecoder::new().decode_complete(&stream[..4], &mut out),
+    ///     LzwDecoder::new().decode(&stream[..4], &mut out),
     ///     Err(Error::MissingEoi)
     /// );
     /// ```
     #[inline]
-    pub fn decode_complete(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    pub fn decode(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         self.decode_impl::<false>(src, out)
     }
 
-    /// Strict decode: an alias for [`decode_complete`](Self::decode_complete).
+    /// Alias for [`Self::decode`].
+    #[inline]
+    pub fn decode_complete(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        self.decode(src, out)
+    }
+
+    /// Alias for [`Self::decode`].
     ///
     /// Requires an `EOI` code and rejects output that does not fit in `out`.
     ///
@@ -275,7 +292,7 @@ impl LzwDecoder {
     /// ```
     #[inline]
     pub fn decode_strict(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        self.decode_complete(src, out)
+        self.decode(src, out)
     }
 
     #[inline(never)]
@@ -647,7 +664,7 @@ impl LzwDecoder {
 
 /// One-shot strict decode using a temporary [`LzwDecoder`].
 ///
-/// Equivalent to [`LzwDecoder::decode_strict`]: `src` must end with an `EOI` code
+/// Equivalent to [`LzwDecoder::decode`]: `src` must end with an `EOI` code
 /// ([`Error::MissingEoi`] otherwise) and the output must fit in `out`
 /// ([`Error::OutputOverflow`] otherwise). Returns the number of bytes written; `Ok(n)` with
 /// `n < out.len()` is possible if `EOI` arrives early, and `out[n..]` is left untouched.
@@ -662,7 +679,7 @@ impl LzwDecoder {
 /// assert_eq!(&out, b"AB");
 /// ```
 pub fn decode(src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-    LzwDecoder::new().decode_strict(src, out)
+    LzwDecoder::new().decode(src, out)
 }
 
 impl Default for LzwDecoder {

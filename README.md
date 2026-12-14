@@ -9,25 +9,23 @@ pinned libtiff.
 
 ## Example
 
-Decode strips or tiles with one reusable decoder. Each call writes into a buffer you own,
-so nothing is allocated.
+Reuse the same decoder for a full strip and a prefix that ends partway through
+a dictionary string.
 
 ```rust
 use tifflzw::{Error, LzwDecoder};
 
-fn decode_all(strips: &[&[u8]], strip_len: usize) -> Result<Vec<u8>, Error> {
-    let mut dec = LzwDecoder::new(); // one decoder, reused for every strip
-    let mut image = vec![0u8; strips.len() * strip_len];
-    for (strip, out) in strips.iter().zip(image.chunks_mut(strip_len)) {
-        dec.decode_complete(strip, out)?;
-    }
-    Ok(image)
-}
-
-// CLEAR (256), 'A', code 258 ("AA"), code 259 ("AAA"), EOI (257) -> "AAAAAA"
+// CLEAR, 'A', code 258 ("AA"), code 259 ("AAA"), EOI
 let strip = [0x80, 0x10, 0x60, 0x50, 0x38, 0x08];
-let image = decode_all(&[&strip, &strip], 6)?;
-assert_eq!(image, b"AAAAAAAAAAAA");
+let mut decoder = LzwDecoder::new();
+let mut out = [0xEE; 8];
+let n = decoder.decode(&strip, &mut out)?;
+assert_eq!(&out[..n], b"AAAAAA");
+assert_eq!(&out[n..], &[0xEE; 2]);
+
+let mut prefix = [0; 4];
+let n = decoder.decode_prefix(&strip, &mut prefix)?;
+assert_eq!(&prefix[..n], b"AAAA");
 # Ok::<(), Error>(())
 ```
 
@@ -41,36 +39,22 @@ assert_eq!(image, b"AAAAAAAAAAAA");
 
 Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-```rust
-use tifflzw::LzwDecoder;
-
-let mut dec = LzwDecoder::new();
-let mut out = [0u8; 4];
-// CLEAR (256), literal 0x41, EOI (257)
-let stream = [0x80, 0x10, 0x60, 0x20];
-let n = dec.decode_complete(&stream, &mut out).unwrap();
-assert_eq!(&out[..n], b"A");
-// Bytes past the decoded length are never modified.
-assert_eq!(&out[n..], &[0, 0, 0]);
-
-// `decode_prefix` stops once `out` is full; `decode_complete` rejects the overflow.
-let mut one = [0u8; 1];
-let stream = [0x80, 0x10, 0x48, 0x50, 0x10]; // CLEAR, 'A', 'B', EOI
-assert_eq!(dec.decode_prefix(&stream, &mut one), Ok(1));
-assert!(dec.decode_complete(&stream, &mut one).is_err());
-```
-
 ## API
 
 | Item | Description |
 | --- | --- |
 | `LzwDecoder` | Reusable decoder state: a 32 KiB dictionary table, held inline. `new()` / `Default`. |
-| `LzwDecoder::decode_complete(src, out)` | Decodes a whole stream and returns the number of bytes written. Requires an `EOI` code: returns `Error::MissingEoi` if the input ends first, and `Error::OutputOverflow` if the data does not fit in `out`. |
+| `tifflzw::decode(src, out)` | One-shot strict decode using a temporary decoder. |
+| `LzwDecoder::decode(src, out)` | Decodes a whole stream and returns the number of bytes written. Requires an `EOI` code: returns `Error::MissingEoi` if the input ends first, and `Error::OutputOverflow` if the data does not fit in `out`. |
 | `LzwDecoder::decode_prefix(src, out)` | Decodes until `out` is full, an `EOI` code, or the end of the input, whichever comes first, and returns the number of bytes written. A missing `EOI` is not an error. |
-| `Error` | `#[non_exhaustive]`: `InvalidStream(&'static str)`, `OutputOverflow { capacity, required }` or `MissingEoi`. Implements `Display` and `std::error::Error`. |
+| `Error` | A non-exhaustive enum implementing `Copy`, `Display` and `core::error::Error`. |
 
-`out` can be at most `u32::MAX` bytes. Both methods leave `out[n..]` unmodified, where `n` is the
-returned length, and on error they never write past the last decoded byte.
+`decode_complete` and `decode_strict` are aliases for `LzwDecoder::decode`.
+All entry points can return `Ok(n)` with `n < out.len()`. Check `n` if you expect
+a particular decoded size. Even with 8-byte stores, the decoder preserves
+`out[n..]` and never zeroes the tail. Output buffers larger than `u32::MAX` bytes
+return `Error::OutputTooLarge`. Input lengths whose bit count
+exceeds `u64::MAX` return `Error::InputTooLarge`.
 
 ## Properties
 
@@ -78,7 +62,7 @@ returned length, and on error they never write past the last decoded byte.
 | --- | --- |
 | Dependencies | None (`proptest` is a dev-dependency only) |
 | Cargo features | None |
-| `std` | Required (`std::error::Error`, `std::fmt`) |
+| `std` | The crate is `#![no_std]`. |
 | `unsafe` | 17 sites in `src/lib.rs`, all inside the decode loop: two `unsafe fn`s (tail code reader, short-phrase store) and 15 `unsafe` blocks for unchecked table loads, unaligned 8-byte source and output reads, and output writes. |
 | Targets | 64-bit and 32-bit targets, including `wasm32-unknown-unknown` (checked in CI). Bit positions are tracked as `u64`, so they do not overflow on 32-bit targets. |
 | MSRV | Rust 1.88 |
