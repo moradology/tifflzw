@@ -7,6 +7,9 @@ extern crate std;
 
 use core::fmt;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 mod streaming;
 pub use streaming::{EoiPolicy, Progress, Status, StreamingDecoder};
 
@@ -175,6 +178,51 @@ fn extend_entry(prev: u64, suffix: u8, offset: usize) -> u64 {
     } else {
         ((len + 1) << 48) | ((offset as u64) << 16) | (prev & 0xff)
     }
+}
+
+/// Store the `len <= 6` low bytes of `value` at `out_pos`, keeping the following bytes,
+/// and advance `ahead` to describe `out[out_pos + len..][..8]`.
+///
+/// # Safety
+/// `out_len - out_pos >= 16`, `1 <= len <= 6`, and `ahead` holds `out[out_pos..][..8]`.
+#[inline(always)]
+unsafe fn store_short(out_ptr: *mut u8, out_pos: usize, value: u64, len: usize, ahead: &mut u64) {
+    let shift = (len * 8) as u32;
+    let mask = (1u64 << shift) - 1;
+    // SAFETY: Caller guarantees 16 writable bytes at `out_ptr.add(out_pos)`.
+    unsafe {
+        (out_ptr.add(out_pos) as *mut u64)
+            .write_unaligned(((value & mask) | (*ahead & !mask)).to_le());
+        let next = u64::from_le((out_ptr.add(out_pos + 8) as *const u64).read_unaligned());
+        *ahead = (*ahead >> shift) | (next << (64 - shift));
+    }
+}
+
+/// Read a `code_bits`-wide big-endian LZW code from the tail of `src_ptr[..src_len]`.
+///
+/// # Safety
+/// `src_ptr` must be valid for reads of `src_len` bytes, `bits.src_bits` must equal
+/// `(src_len as u64) * 8`, and `code_bits` must be in `9..=12`.
+#[inline(always)]
+unsafe fn read_code_slow(
+    src_ptr: *const u8,
+    src_len: usize,
+    bits: &mut BitCursor,
+    code_bits: u32,
+) -> Option<u16> {
+    if !bits.has_bits(code_bits) {
+        return None;
+    }
+    let byte_pos = bits.byte_pos();
+    let bit_off = bits.bit_off();
+    let mut chunk: u64 = 0;
+    let avail = (src_len - byte_pos).min(8);
+    for k in 0..avail {
+        // SAFETY: `k < avail <= src_len - byte_pos`, so `byte_pos + k < src_len`.
+        chunk |= (unsafe { *src_ptr.add(byte_pos + k) } as u64) << (56 - k * 8);
+    }
+    bits.advance(code_bits);
+    Some(((chunk << bit_off) >> (64 - code_bits)) as u16)
 }
 
 /// Reusable flat-table state for high-throughput MSB-first TIFF LZW decoding.
@@ -355,63 +403,12 @@ impl LzwDecoder {
         }
         reload_ahead!();
 
-        /// Store the `len <= 6` low bytes of `value` at `out_pos`, keeping the following bytes,
-        /// and advance `ahead` to describe `out[out_pos + len..][..8]`.
-        ///
-        /// # Safety
-        /// `out_len - out_pos >= 16`, `1 <= len <= 6`, and `ahead` holds `out[out_pos..][..8]`.
-        #[inline(always)]
-        unsafe fn store_short(
-            out_ptr: *mut u8,
-            out_pos: usize,
-            value: u64,
-            len: usize,
-            ahead: &mut u64,
-        ) {
-            let shift = (len * 8) as u32;
-            let mask = (1u64 << shift) - 1;
-            // SAFETY: Caller guarantees 16 writable bytes at `out_ptr.add(out_pos)`.
-            unsafe {
-                (out_ptr.add(out_pos) as *mut u64)
-                    .write_unaligned(((value & mask) | (*ahead & !mask)).to_le());
-                let next = u64::from_le((out_ptr.add(out_pos + 8) as *const u64).read_unaligned());
-                *ahead = (*ahead >> shift) | (next << (64 - shift));
-            }
-        }
-
         let mut cursor = DictionaryCursor::reset();
         let mut prev_out_pos: usize = 0;
         // Every phrase has a positive packed length, so zero means awaiting a literal.
         let mut prev_entry: u64 = 0;
 
         let entries = &mut self.entries;
-
-        /// Read a `code_bits`-wide big-endian LZW code from the tail of `src_ptr[..src_len]`.
-        ///
-        /// # Safety
-        /// `src_ptr` must be valid for reads of `src_len` bytes, `bits.src_bits` must equal
-        /// `(src_len as u64) * 8`, and `code_bits` must be in `9..=12`.
-        #[inline(always)]
-        unsafe fn read_code_slow(
-            src_ptr: *const u8,
-            src_len: usize,
-            bits: &mut BitCursor,
-            code_bits: u32,
-        ) -> Option<u16> {
-            if !bits.has_bits(code_bits) {
-                return None;
-            }
-            let byte_pos = bits.byte_pos();
-            let bit_off = bits.bit_off();
-            let mut chunk: u64 = 0;
-            let avail = (src_len - byte_pos).min(8);
-            for k in 0..avail {
-                // SAFETY: `k < avail <= src_len - byte_pos`, so `byte_pos + k < src_len`.
-                chunk |= (unsafe { *src_ptr.add(byte_pos + k) } as u64) << (56 - k * 8);
-            }
-            bits.advance(code_bits);
-            Some(((chunk << bit_off) >> (64 - code_bits)) as u16)
-        }
 
         // The 12-bit batch has a fixed code width and can skip dictionary insertion once full.
         macro_rules! emit_normal {

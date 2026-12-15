@@ -98,9 +98,42 @@ Use `reset()` before the next strip or tile.
 | Dependencies | None (`proptest` is a dev-dependency only) |
 | Cargo features | None |
 | `std` | The crate is `#![no_std]`. |
-| `unsafe` | 17 sites in `src/lib.rs`, all inside the decode loop: two `unsafe fn`s (tail code reader, short-phrase store) and 15 `unsafe` blocks for unchecked table loads, unaligned 8-byte source and output reads, and output writes. |
+| `unsafe` | 17 sites in `src/lib.rs`, all in the whole-block decoder: two `unsafe fn`s (tail code reader, short-phrase store) and 15 `unsafe` blocks for unchecked table loads, unaligned 8-byte source and output reads, and output writes. |
 | Targets | 64-bit and 32-bit targets, including `wasm32-unknown-unknown` (checked in CI). Bit positions are tracked as `u64`, so they do not overflow on 32-bit targets. |
 | MSRV | Rust 1.88 |
+
+## Verification
+
+### Lean 4 proves
+
+The [Lean 4 proofs](proofs/lean/) cover handwritten models of selected
+whole-block decoder operations. They establish tail preservation and lookahead
+updates for one-to-six-byte stores, four 12-bit slices of a 64-bit input word,
+and space for four short stores given 40 free bytes.
+
+For modeled histories of completed phrases, the proofs bound dictionary growth
+and phrase lengths. They show that the previous phrase ends at the current
+output position, so even a full KwKwK copy reads only earlier output.
+
+The models are not mechanically extracted from Rust. They do not verify
+pointer operations, packed entries, or end-to-end decoding.
+
+### Kani proves
+
+The [Kani harnesses](src/kani_proofs.rs) check the Rust implementation directly.
+
+- For 1–6 bytes at offsets 0–8 in a 24-byte buffer, `store_short` writes only
+  the requested low bytes and updates lookahead to the next eight bytes.
+- For inputs up to 10 bytes, every valid bit position and widths 9–12,
+  `read_code_slow` stays in bounds and returns a code of the requested width
+  exactly when enough bits remain.
+- Extending lengths 1–4095 preserves the first byte, increments the length
+  and stores the exact 32-bit offset for phrases longer than six bytes.
+- For every 5-byte input and initial 24-byte output, a successful strict
+  decode returns an in-bounds length and preserves every byte after it.
+  This covers at most four 9-bit codes.
+
+Run `cargo kani --output-format terse -j 2` with Kani 0.68.0.
 
 ## Testing
 
