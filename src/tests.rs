@@ -1071,7 +1071,7 @@ fn streaming_long_prefixes_across_windows_and_clear() {
     // codes 64 apart. Redefine the same codes with another byte after CLEAR.
     let mut codes = Vec::new();
     let mut expected = Vec::new();
-    for byte in [b'A', b'B'] {
+    for byte in *b"AB" {
         codes.extend([CLEAR_CODE, u16::from(byte)]);
         codes.extend(FIRST_CODE..=340);
         expected.extend(core::iter::repeat_n(byte, 84 * 85 / 2));
