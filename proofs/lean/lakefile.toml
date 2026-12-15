@@ -1,0 +1,5 @@
+name = "tifflzw-proofs"
+defaultTargets = ["TifflzwProofs"]
+
+[[lean_lib]]
+name = "TifflzwProofs"

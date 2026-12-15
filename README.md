@@ -102,6 +102,17 @@ Use `reset()` before the next strip or tile.
 | Targets | 64-bit and 32-bit targets, including `wasm32-unknown-unknown` (checked in CI). Bit positions are tracked as `u64`, so they do not overflow on 32-bit targets. |
 | MSRV | Rust 1.88 |
 
+## Verification
+
+Lean 4 proves that short writes preserve the following bytes and update the
+lookahead correctly. It also proves that the fast path reads four consecutive
+12-bit codes and has enough space for four short writes. Dictionary indices
+and phrase lengths stay in bounds, and copies from earlier output do not
+overlap their destinations, including when the code equals the next free slot.
+
+The [proofs](proofs/lean/) use standalone mathematical models written by hand.
+They are not mechanically extracted from Rust.
+
 ## Testing
 
 - Unit and property tests (`proptest`) cover truncated input, bad codes and buffer limits.
