@@ -41,7 +41,7 @@ theorem advance_ahead (ahead nextWord : Word) (len i : Nat)
 chunk from the most significant bit, before alignment. -/
 
 def Slice12 (chunk : Word) (start : Nat) (code : Word) : Prop :=
-  code.toNat < 4096 ∧ ∀ j : Nat, j < 12 →
+  start + 12 ≤ 64 ∧ code.toNat < 4096 ∧ ∀ j : Nat, j < 12 →
     code.getLsbD (11 - j) = chunk.getLsbD (63 - (start + j))
 
 theorem aligned_bit (chunk : Word) (bitOff base j : Nat)
@@ -57,7 +57,7 @@ theorem aligned_bit (chunk : Word) (bitOff base j : Nat)
 theorem masked_slice (chunk : Word) (bitOff base : Nat)
     (hoff : bitOff ≤ 7) (hb : 16 ≤ base) (ht : base ≤ 52) :
     Slice12 chunk (bitOff + (52 - base)) (((chunk <<< bitOff) >>> base) &&& 0xFFF#64) := by
-  constructor
+  refine ⟨by omega, ?_, ?_⟩
   · rw [BitVec.toNat_and]
     exact Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
   · intro j hj
@@ -75,7 +75,7 @@ theorem batch (chunk : Word) (bitOff : Nat) (hoff : bitOff ≤ 7) :
     Slice12 chunk (bitOff + 12) ((aligned >>> 40) &&& 0xFFF#64) ∧
     Slice12 chunk (bitOff + 24) ((aligned >>> 28) &&& 0xFFF#64) ∧
     Slice12 chunk (bitOff + 36) ((aligned >>> 16) &&& 0xFFF#64) := by
-  refine ⟨by omega, ⟨?_, ?_⟩, masked_slice chunk bitOff 40 hoff (by decide) (by decide),
+  refine ⟨by omega, ⟨by omega, ?_, ?_⟩, masked_slice chunk bitOff 40 hoff (by decide) (by decide),
     masked_slice chunk bitOff 28 hoff (by decide) (by decide),
     masked_slice chunk bitOff 16 hoff (by decide) (by decide)⟩
   · exact BitVec.toNat_ushiftRight_lt (chunk <<< bitOff) 52 (by decide)
@@ -140,23 +140,34 @@ def put (t : Table) (slot : Nat) (e : Entry) : Table :=
 def Active (c : DictionaryCursor) (k : Nat) : Prop :=
   k < 256 ∨ (258 ≤ k ∧ k < c.nextCode)
 
--- Each step may choose any active previous phrase. This includes the most
--- recently inserted entry after KwKwK. Output positions count completed bytes.
-inductive History : DictionaryCursor → Nat → Table → Prop where
-  | literal (start : Nat) : History reset (start + 1) (fun _ => ⟨1, 0⟩)
-  | normal {c pos t} (prior : History c pos t) (p code prevPos : Nat)
-      (prev : Active c p) (current : Active c code)
-      (span : prevPos + (t p).len ≤ pos) (room : c.nextCode < 4096) :
-      History (insert c) (pos + (t code).len)
-        (put t c.nextCode (extendEntry (t p) prevPos))
-  | kwkwk {c pos t} (prior : History c pos t) (p code prevPos : Nat)
-      (prev : Active c p) (special : code = c.nextCode) (fits : code < 4096)
-      (span : prevPos + (t p).len ≤ pos) :
-      History (insert c) (pos + ((t p).len + 1))
-        (put t c.nextCode (extendEntry (t p) pos))
-  | full {c pos t} (prior : History c pos t) (code : Nat)
-      (current : Active c code) (frozen : c.nextCode = 4096) :
-      History c (pos + (t code).len) t
+structure DecoderState where
+  prevCode : Option Nat
+  prevOutPos : Nat
+  outPos : Nat
+  cursor : DictionaryCursor
+  table : Table
+
+-- CLEAR forgets all nonliteral entries and preserves the output position.
+def cleared (pos : Nat) : DecoderState :=
+  ⟨none, pos, pos, reset, fun _ => ⟨1, 0⟩⟩
+
+-- Histories record completed phrases. A truncated copy ends decoding.
+inductive History : DecoderState → Prop where
+  | initial : History (cleared 0)
+  | clearCode {s} (prior : History s) : History (cleared s.outPos)
+  | literal {pos} (prior : History (cleared pos)) (code : Nat) (lit : code < 256) :
+      History ⟨some code, pos, pos + 1, reset, fun _ => ⟨1, 0⟩⟩
+  | normal {s} (prior : History s) (p code : Nat) (prev : s.prevCode = some p)
+      (current : Active s.cursor code) (room : s.cursor.nextCode < 4096) :
+      History ⟨some code, s.outPos, s.outPos + (s.table code).len, insert s.cursor,
+        put s.table s.cursor.nextCode (extendEntry (s.table p) s.prevOutPos)⟩
+  | kwkwk {s} (prior : History s) (p code : Nat) (prev : s.prevCode = some p)
+      (special : code = s.cursor.nextCode) (fits : code < 4096) :
+      History ⟨some code, s.outPos, s.outPos + ((s.table p).len + 1), insert s.cursor,
+        put s.table s.cursor.nextCode (extendEntry (s.table p) s.outPos)⟩
+  | full {s} (prior : History s) (code : Nat) (prev : s.prevCode ≠ none)
+      (current : Active s.cursor code) (frozen : s.cursor.nextCode = 4096) :
+      History ⟨some code, s.outPos, s.outPos + (s.table code).len, s.cursor, s.table⟩
 
 -- A literal has length one. Each insertion can increase the maximum by one.
 def Valid (c : DictionaryCursor) (pos : Nat) (t : Table) : Prop :=
@@ -171,74 +182,129 @@ theorem insert_valid {c : DictionaryCursor} {pos : Nat} {t : Table}
   intro k active
   by_cases fresh : k = c.nextCode
   · obtain ⟨_, bound, _⟩ := valid p prev
-    simp only [put, if_pos fresh, extendEntry, insert]
+    have lookup : put t c.nextCode (extendEntry (t p) offset) k =
+        extendEntry (t p) offset := by simp [put, fresh]
+    rw [lookup]
+    simp only [extendEntry, insert]
     refine ⟨by omega, by omega, ?_⟩
     intro long
-    rw [if_neg (show ¬ (t p).len < 6 by omega)]
-    exact written
+    simpa [show ¬ (t p).len < 6 by omega] using written
   · have old : Active c k := by
       unfold Active at active ⊢
       simp only [insert] at active
       omega
     obtain ⟨lo, bound, span⟩ := valid k old
-    simp only [put, if_neg fresh, insert]
+    have lookup : put t c.nextCode (extendEntry (t p) offset) k = t k := by simp [put, fresh]
+    simp only [lookup, insert]
     exact ⟨lo, by omega, fun long => Nat.le_trans (span long) forward⟩
 
-theorem invariant {c : DictionaryCursor} {pos : Nat} {t : Table}
-    (history : History c pos t) : Width c ∧ Valid c pos t := by
-  induction history with
-  | literal start =>
-    refine ⟨Or.inl ⟨rfl, by decide, by decide⟩, ?_⟩
-    intro k _
-    simp [reset]
-  | normal prior p code prevPos prev current span room ih =>
-    obtain ⟨positive, _, _⟩ := ih.2 code current
-    exact ⟨insert_width _ ih.1 room,
-      insert_valid ih.2 p prevPos _ prev (by omega) (by omega)⟩
-  | kwkwk prior p code prevPos prev special fits span ih =>
-    exact ⟨insert_width _ ih.1 (by omega),
-      insert_valid ih.2 p _ _ prev (by omega) (by omega)⟩
-  | full prior code current frozen ih =>
-    refine ⟨ih.1, ?_⟩
-    intro k active
-    obtain ⟨lo, bound, span⟩ := ih.2 k active
-    exact ⟨lo, bound, fun long => Nat.le_trans (span long) (by omega)⟩
+def Previous (s : DecoderState) : Prop :=
+  ∀ p, s.prevCode = some p →
+    Active s.cursor p ∧ s.prevOutPos + (s.table p).len = s.outPos
 
-theorem cursor_bounds {c : DictionaryCursor} {pos : Nat} {t : Table}
-    (history : History c pos t) :
-    258 ≤ c.nextCode ∧ c.nextCode ≤ 4096 ∧ 9 ≤ c.codeBits ∧ c.codeBits ≤ 12 ∧
-    ∀ code : Nat, code < c.nextCode → code < 4096 := by
+theorem cleared_invariant (pos : Nat) :
+    Width (cleared pos).cursor ∧ Valid (cleared pos).cursor pos (cleared pos).table ∧
+    Previous (cleared pos) := by
+  have width : Width reset := Or.inl ⟨rfl, by decide, by decide⟩
+  refine ⟨width, ?_, ?_⟩
+  · intro k _
+    simp [cleared, reset]
+  · intro p h
+    cases h
+
+theorem invariant {s : DecoderState} (history : History s) :
+    Width s.cursor ∧ Valid s.cursor s.outPos s.table ∧ Previous s := by
+  induction history with
+  | initial => exact cleared_invariant 0
+  | @clearCode s _ _ => exact cleared_invariant s.outPos
+  | @literal pos _ code lit _ =>
+    obtain ⟨width, valid, _⟩ := cleared_invariant (pos + 1)
+    refine ⟨width, valid, ?_⟩
+    intro p h
+    change some code = some p at h
+    have eq := Option.some.inj h
+    subst p
+    exact ⟨Or.inl lit, rfl⟩
+  | @normal s _ p code prev current room ih =>
+    obtain ⟨width, valid, previous⟩ := ih
+    obtain ⟨active, span⟩ := previous p prev
+    have positive := (valid code current).1
+    refine ⟨insert_width _ width room,
+      insert_valid valid p s.prevOutPos (s.outPos + (s.table code).len) active
+        (by omega) (by omega), ?_⟩
+    intro k h
+    change some code = some k at h
+    have eq := Option.some.inj h
+    subst k
+    unfold Width at width
+    unfold Active at current
+    have old : code ≠ s.cursor.nextCode := by omega
+    constructor
+    · change Active (insert s.cursor) code
+      unfold Active
+      simp only [insert]
+      omega
+    · simp [put, old]
+  | @kwkwk s _ p code prev special fits ih =>
+    obtain ⟨width, valid, previous⟩ := ih
+    have active := (previous p prev).1
+    subst code
+    refine ⟨insert_width _ width fits,
+      insert_valid valid p s.outPos (s.outPos + ((s.table p).len + 1)) active
+        (by omega) (by omega), ?_⟩
+    intro k h
+    change some s.cursor.nextCode = some k at h
+    have eq := Option.some.inj h
+    subst k
+    constructor
+    · unfold Width at width
+      exact Or.inr ⟨by omega, Nat.lt_succ_self _⟩
+    · simp [put, extendEntry]
+  | @full s _ code _ current _ ih =>
+    refine ⟨ih.1, ?_, ?_⟩
+    · intro k active
+      obtain ⟨lo, bound, span⟩ := ih.2.1 k active
+      exact ⟨lo, bound, fun long => Nat.le_trans (span long) (Nat.le_add_right _ _)⟩
+    · intro k h
+      change some code = some k at h
+      have eq := Option.some.inj h
+      subst k
+      exact ⟨current, rfl⟩
+
+theorem cursor_bounds {s : DecoderState} (history : History s) :
+    258 ≤ s.cursor.nextCode ∧ s.cursor.nextCode ≤ 4096 ∧
+    9 ≤ s.cursor.codeBits ∧ s.cursor.codeBits ≤ 12 ∧
+    ∀ code : Nat, code < s.cursor.nextCode → code < 4096 := by
   have hw := (invariant history).1
   unfold Width at hw
   refine ⟨by omega, by omega, by omega, by omega, ?_⟩
   intro code lt
   omega
 
-theorem entry_bounds {c : DictionaryCursor} {pos : Nat} {t : Table}
-    (history : History c pos t) (code : Nat) (active : Active c code) :
-    1 ≤ (t code).len ∧ (t code).len ≤ 4096 ∧
-    (6 < (t code).len → (t code).off + (t code).len ≤ pos) := by
-  obtain ⟨lo, bound, span⟩ := (invariant history).2 code active
+theorem entry_bounds {s : DecoderState} (history : History s)
+    (code : Nat) (active : Active s.cursor code) :
+    1 ≤ (s.table code).len ∧ (s.table code).len ≤ 4096 ∧
+    (6 < (s.table code).len → (s.table code).off + (s.table code).len ≤ s.outPos) := by
+  obtain ⟨lo, bound, span⟩ := (invariant history).2.1 code active
   have limit := (cursor_bounds history).2.1
   exact ⟨lo, by omega, span⟩
 
 /-- Both full and truncated normal copies end before the destination starts. -/
-theorem emit_normal_copy {c : DictionaryCursor} {pos : Nat} {t : Table}
-    (history : History c pos t) (code avail : Nat) (active : Active c code)
-    (long : 6 < (t code).len) :
-    (t code).off + min avail (t code).len ≤ pos := by
+theorem emit_normal_copy {s : DecoderState} (history : History s)
+    (code avail : Nat) (active : Active s.cursor code) (long : 6 < (s.table code).len) :
+    (s.table code).off + min avail (s.table code).len ≤ s.outPos := by
   have span := (entry_bounds history code active).2.2 long
   omega
 
-/-- KwKwK copies the previous phrase, never the newly installed entry at pos.
-The suffix, if it fits, is a separate single-byte write. -/
-theorem kwkwk_copy {c : DictionaryCursor} {pos : Nat} {t : Table}
-    (history : History c pos t) (code p prevPos avail : Nat) (prev : Active c p)
-    (special : code = c.nextCode) (fits : code < 4096)
-    (span : prevPos + (t p).len ≤ pos) :
-    prevPos + min avail (t p).len ≤ pos ∧
-    (extendEntry (t p) pos).len ≤ 4096 := by
-  have bound := ((invariant history).2 p prev).2.1
+/-- KwKwK copies the previous phrase. The suffix is a separate byte write. -/
+theorem kwkwk_copy {s : DecoderState} (history : History s)
+    (code p avail : Nat) (prev : s.prevCode = some p)
+    (special : code = s.cursor.nextCode) (fits : code < 4096) :
+    s.prevOutPos + min avail (s.table p).len ≤ s.outPos ∧
+    (extendEntry (s.table p) s.outPos).len ≤ 4096 := by
+  obtain ⟨_, valid, previous⟩ := invariant history
+  obtain ⟨active, span⟩ := previous p prev
+  have bound := (valid p active).2.1
   simp only [extendEntry]
   omega
 

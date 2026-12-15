@@ -8,9 +8,10 @@ lake build
 lake env lean check_axioms.lean
 ```
 
-The audit checks every declaration in `TifflzwProofs.Lzw`, including helpers,
-and reports the named theorem count. Only `propext`, `Classical.choice`, and
-`Quot.sound` may occur as axiom dependencies.
+The audit checks every declaration in `TifflzwProofs.Lzw`, including
+definitions, opaque constants and generated helpers. It rejects custom
+axioms and requires exactly 15 named theorems in the module namespace.
+Only `propext`, `Classical.choice`, and `Quot.sound` may occur as axiom dependencies.
 
 ## Scope
 
@@ -19,13 +20,18 @@ and reports the named theorem count. Only `propext`, `Classical.choice`, and
 - For offsets 0 through 7 in a big-endian word, each batch result matches its
   12 input bits and is below 4096. With 40 bytes free, four short writes
   leave at least 16 bytes free even after the fourth.
-- Each dictionary history starts with a literal after reset. It tracks TIFF
-  width changes at 511, 1023 and 2047, then stops inserting at 4096.
-  Entries model the length and offset fields, ignoring inline payloads.
-  Given a completed previous phrase, normal insertion points back to its
-  start. KwKwK copies from that phrase and records the new phrase's start.
-  The source ends at or before the destination for full and partial copies.
+- The initial state and CLEAR have no previous code. CLEAR preserves the
+  output position. The first data code must be a literal. Normal codes
+  reference active entries, and KwKwK uses the next free slot. Widths grow
+  at 511, 1023 and 2047. Insertions stop at 4096.
+- For completed phrases, induction proves that the previous code is active
+  and its phrase ends exactly at the current output position. Normal insertion
+  uses the previous start for long entries. KwKwK records the new start for
+  long entries. Both normal long copies and KwKwK copies read ranges ending
+  at or before the destination, including when truncated. The KwKwK suffix
+  is a separate write.
 
-These are hand-written models of the whole-block decoder in `src/lib.rs`.
-They do not verify Rust execution, pointer validity, field packing, the
-streaming decoder, or end-to-end decoding.
+These handwritten models are not mechanically extracted from Rust. Entries
+represent lengths and offsets only. The proofs do not verify packed entries,
+payload bytes, pointer validity, Rust execution, the streaming decoder, or
+end-to-end decoding.

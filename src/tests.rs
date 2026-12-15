@@ -266,11 +266,18 @@ fn lzw_12bit_batch_long_followed_by_short_never_overflows_or_underflows() {
 
 /// Safe, single-code-at-a-time reference TIFF MSB-first (early-change) LZW decoder.
 fn reference_lzw_decode_single_code(src: &[u8], max_out: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    reference_lzw_decode_into(src, max_out, &mut out)?;
+    Ok(out)
+}
+
+// Keep the decoded prefix available to callers even on an invalid code.
+fn reference_lzw_decode_into(src: &[u8], max_out: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+    out.clear();
     let mut dict: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
     dict.push(Vec::new()); // 256 = CLEAR
     dict.push(Vec::new()); // 257 = EOI
 
-    let mut out = Vec::new();
     let mut bit_pos: usize = 0;
     let src_bits = src.len() * 8;
     let mut code_bits: u32 = 9;
@@ -332,7 +339,7 @@ fn reference_lzw_decode_single_code(src: &[u8], max_out: usize) -> Result<Vec<u8
             code_bits += 1;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[test]
@@ -809,8 +816,6 @@ fn bit_cursor_handles_512mib_and_32bit_boundaries_without_overflow() {
     assert!(BitCursor::new(usize::MAX).is_none());
 }
 
-/// Run both decode modes into sentinel-filled buffers and check `out[n..]` (or, on error,
-/// everything past the reference prefix) is never modified.
 /// Pack 9-bit codes without the 16 trailing zero bytes `pack_lzw_codes` appends.
 fn unpadded_9bit(codes: &[u16]) -> Vec<u8> {
     let mut v = pack_lzw_codes(&codes.iter().map(|&c| (c, 9)).collect::<Vec<_>>());
@@ -820,7 +825,9 @@ fn unpadded_9bit(codes: &[u16]) -> Vec<u8> {
 
 fn assert_tail_preserved(src: &[u8], out_len: usize) {
     const SENTINEL: u8 = 0xA5;
-    let reference = reference_lzw_decode_single_code(src, out_len).ok();
+    let mut reference = Vec::new();
+    let reference_result = reference_lzw_decode_into(src, out_len, &mut reference);
+    let n = reference.len();
     for complete in [false, true] {
         let mut dec = LzwDecoder::new();
         let mut out = vec![SENTINEL; out_len];
@@ -829,20 +836,11 @@ fn assert_tail_preserved(src: &[u8], out_len: usize) {
         } else {
             dec.decode_prefix(src, &mut out)
         };
-        let n = match res {
-            Ok(n) => {
-                if let Some(r) = &reference {
-                    assert_eq!(&out[..n], &r[..n], "complete={complete}");
-                }
-                n
-            }
-            // On error, nothing past the last byte written may differ from the sentinel or the
-            // decoded data; find the decoded prefix by trimming trailing sentinels.
-            Err(_) => out
-                .iter()
-                .rposition(|&b| b != SENTINEL)
-                .map_or(0, |i| i + 1),
-        };
+        if let Ok(written) = res {
+            assert!(reference_result.is_ok());
+            assert_eq!(written, n, "complete={complete}");
+        }
+        assert_eq!(&out[..n], reference.as_slice(), "complete={complete}");
         assert!(
             out[n..].iter().all(|&b| b == SENTINEL),
             "complete={complete} out_len={out_len} n={n}: tail clobbered: {:?}",

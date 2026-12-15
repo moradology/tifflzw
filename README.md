@@ -104,14 +104,17 @@ Use `reset()` before the next strip or tile.
 
 ## Verification
 
-Lean 4 proves that short writes preserve the following bytes and update the
-lookahead correctly. It also proves that the fast path reads four consecutive
-12-bit codes and has enough space for four short writes. Dictionary indices
-and phrase lengths stay in bounds, and copies from earlier output do not
-overlap their destinations, including when the code equals the next free slot.
+The [Lean 4 proofs](proofs/lean/) cover handwritten models of selected
+whole-block decoder operations. They establish tail preservation and lookahead
+updates for one-to-six-byte stores, four 12-bit slices of a 64-bit input word,
+and space for four short stores given 40 free bytes.
 
-The [proofs](proofs/lean/) use standalone mathematical models written by hand.
-They are not mechanically extracted from Rust.
+For modeled histories of completed phrases, the proofs bound dictionary growth
+and phrase lengths. They show that the previous phrase ends at the current
+output position, so even a full KwKwK copy reads only earlier output.
+
+The models are not mechanically extracted from Rust. They do not verify
+pointer operations, packed entries, or end-to-end decoding.
 
 ## Testing
 
