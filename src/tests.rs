@@ -24,6 +24,7 @@ fn pack_lzw_codes(codes: &[(u16, u8)]) -> Vec<u8> {
 
 #[test]
 fn const_decoder_and_clone_decode_identically() {
+    #[allow(clippy::large_const_arrays)]
     const DECODER: LzwDecoder = LzwDecoder::new();
     let mut decoder = DECODER;
     let mut cloned = decoder.clone();
