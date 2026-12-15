@@ -23,6 +23,26 @@ fn pack_lzw_codes(codes: &[(u16, u8)]) -> Vec<u8> {
 }
 
 #[test]
+fn const_decoder_and_clone_decode_identically() {
+    #[allow(clippy::large_const_arrays)]
+    const DECODER: LzwDecoder = LzwDecoder::new();
+    let mut decoder = DECODER;
+    let mut cloned = decoder.clone();
+    let stream = pack_lzw_codes(&[
+        (CLEAR_CODE, 9),
+        (65, 9),
+        (66, 9),
+        (FIRST_CODE, 9),
+        (EOI_CODE, 9),
+    ]);
+    for dec in [&mut decoder, &mut cloned] {
+        let mut out = [0; 4];
+        assert_eq!(dec.decode(&stream, &mut out), Ok(4));
+        assert_eq!(&out, b"ABAB");
+    }
+}
+
+#[test]
 fn full_output_allows_control_codes_and_counts_a_dictionary_phrase() {
     let stream = |codes: &[u16]| pack_lzw_codes(&codes.iter().map(|&c| (c, 9)).collect::<Vec<_>>());
     let mut dec = LzwDecoder::new();
