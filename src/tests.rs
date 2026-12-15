@@ -81,9 +81,9 @@ fn packed_literal_store_has_stream_byte_order() {
 
 /// Independent, safe, code-at-a-time TIFF LZW reference decoder with no output limit.
 ///
-/// Returns the full decoded output and the cumulative end offset after each emitted code,
-/// so the exact `OutputOverflow { required }` for any capacity can be derived.
-fn reference_lzw_decode_with_code_ends(src: &[u8]) -> (Vec<u8>, Vec<usize>) {
+/// Returns decoded bytes, cumulative output offsets, and (next_code, width) at EOI.
+/// The offsets let the exact `OutputOverflow { required }` be derived for any capacity.
+fn reference_lzw_decode_with_code_ends(src: &[u8]) -> (Vec<u8>, Vec<usize>, (usize, usize)) {
     let mut dict: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
     dict.push(Vec::new());
     dict.push(Vec::new());
@@ -97,7 +97,7 @@ fn reference_lzw_decode_with_code_ends(src: &[u8]) -> (Vec<u8>, Vec<usize>) {
             bit_pos += 1;
         }
         match code {
-            257 => break,
+            257 => return (out, ends, (dict.len(), code_bits)),
             256 => {
                 dict.truncate(258);
                 code_bits = 9;
@@ -132,7 +132,7 @@ fn reference_lzw_decode_with_code_ends(src: &[u8]) -> (Vec<u8>, Vec<usize>) {
             code_bits += 1;
         }
     }
-    (out, ends)
+    panic!("reference stream ended without EOI")
 }
 
 #[derive(Clone)]
@@ -191,7 +191,7 @@ fn lzw_12bit_batch_long_followed_by_short_never_overflows_or_underflows() {
         let mut probe = base.codes.clone();
         probe.push((long_code(len), base.width));
         probe.push((EOI_CODE, base.width));
-        let (full, ends) = reference_lzw_decode_with_code_ends(&pack_lzw_codes(&probe));
+        let (full, ends, _) = reference_lzw_decode_with_code_ends(&pack_lzw_codes(&probe));
         let start = ends[ends.len() - 2];
         assert_eq!(ends.last().unwrap() - start, len);
         assert!(full[start..].iter().all(|&b| b == b'A'));
@@ -233,7 +233,7 @@ fn lzw_12bit_batch_long_followed_by_short_never_overflows_or_underflows() {
             b.push(long_code(len));
             assert_eq!(b.width, 12);
             let stream = b.finish();
-            let (full, ends) = reference_lzw_decode_with_code_ends(&stream);
+            let (full, ends, _) = reference_lzw_decode_with_code_ends(&stream);
             let batch_start = ends[prefix_codes - 2];
             assert_eq!(ends[prefix_codes - 1] - batch_start, len);
 
@@ -644,8 +644,6 @@ fn encode_tiff_lzw(data: &[u8]) -> Vec<u8> {
 
 #[test]
 fn lzw_encoder_eoi_width_bump_at_bit_width_boundaries_and_12bit() {
-    // 254 distinct bytes hits the exact 9->10 bit early-change boundary right before EOI.
-    let exact_254: Vec<u8> = (0u8..=253).collect();
     // High-entropy stream crossing 9->10, 10->11, 11->12, and 4096-entry table reset.
     let mut long_12bit = Vec::with_capacity(4500);
     let mut s = 0x1234_5678_9ABC_DEF0u64;
@@ -657,13 +655,21 @@ fn lzw_encoder_eoi_width_bump_at_bit_width_boundaries_and_12bit() {
     }
 
     let mut dec = LzwDecoder::new();
-    for payload in [
-        &exact_254[..253],
-        &exact_254[..254],
-        &long_12bit[..766],
-        &long_12bit[..1790],
-        &long_12bit[..],
+    // Prefix lengths account for repeated pairs in this seeded stream.
+    // Each group ends one insertion before, at, and one after early change.
+    for (len, next_code, width) in [
+        (253, 510, 9),
+        (254, 511, 10),
+        (255, 512, 10),
+        (770, 1022, 10),
+        (771, 1023, 11),
+        (772, 1024, 11),
+        (1815, 2046, 11),
+        (1816, 2047, 12),
+        (1817, 2048, 12),
+        (4500, 819, 10), // After the table reset.
     ] {
+        let payload = &long_12bit[..len];
         let encoded = encode_tiff_lzw(payload);
         let mut out = vec![0xAAu8; payload.len()];
         let got = dec
@@ -672,7 +678,8 @@ fn lzw_encoder_eoi_width_bump_at_bit_width_boundaries_and_12bit() {
         assert_eq!(got, payload.len());
         assert_eq!(out.as_slice(), payload, "len={} mismatch", payload.len());
 
-        let ref_out = reference_lzw_decode_single_code(&encoded, payload.len().max(1)).unwrap();
+        let (ref_out, _, eoi) = reference_lzw_decode_with_code_ends(&encoded);
+        assert_eq!(eoi, (next_code, width), "len={len}");
         assert_eq!(ref_out.as_slice(), payload);
     }
 }
