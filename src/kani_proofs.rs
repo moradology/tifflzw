@@ -19,9 +19,17 @@ fn kani_store_short_preserves_tail_and_ahead() {
     unsafe { store_short(out.as_mut_ptr(), out_pos, value, len, &mut ahead) };
 
     let end = out_pos + len;
-    let mut expected = before;
-    expected[out_pos..end].copy_from_slice(&value.to_le_bytes()[..len]);
-    assert!(out == expected);
+    let value_bytes = value.to_le_bytes();
+    // An arbitrary index checks all 24 bytes without unrolling memcmp.
+    let i: usize = kani::any();
+    if i < out.len() {
+        let expected = if out_pos <= i && i < end {
+            value_bytes[i - out_pos]
+        } else {
+            before[i]
+        };
+        assert!(out[i] == expected);
+    }
     assert!(ahead == word(&out, end));
 }
 
