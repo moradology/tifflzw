@@ -36,9 +36,11 @@ fn libtiff_strips_and_tile() {
             })
             .skip(skip)
             .collect();
-        let mut dst = vec![0; len];
-        assert_eq!(decoder.decode_complete(stream, &mut dst).unwrap(), len);
-        assert_eq!(dst, expected);
+        for capacity in [len, len + 64] {
+            let mut dst = vec![0; capacity];
+            assert_eq!(decoder.decode_complete(stream, &mut dst).unwrap(), len);
+            assert_eq!(dst[..len], expected);
+        }
         let mut streaming = StreamingDecoder::new();
         for input in [1, 3, 7, 64] {
             for output in [1, 3, 7, 64] {
@@ -50,6 +52,7 @@ fn libtiff_strips_and_tile() {
                     let p = streaming
                         .push(&src[..src.len().min(input)], &mut row[..output])
                         .unwrap();
+                    assert!(p.written <= remaining.len(), "excess streaming output");
                     assert_eq!(&row[..p.written], &remaining[..p.written]);
                     remaining = &remaining[p.written..];
                     src = &src[p.consumed..];
