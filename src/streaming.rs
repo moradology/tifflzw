@@ -42,6 +42,18 @@ struct Entry {
     first: u8,
 }
 
+// Direct-mapped by code. Hits refer only to complete phrases written by
+// this push since the last CLEAR. Collisions just cost a longer prefix walk.
+#[derive(Clone, Copy, Default)]
+struct CachedPhrase {
+    code: u16,
+    start: usize,
+    len: u16,
+}
+
+const CACHE_SIZE: usize = 64;
+const PREFIX_DISTANCE: usize = 16;
+
 /// Incremental TIFF LZW decoder with about 20 KiB of inline storage.
 ///
 /// The dictionary owns its history. Output may be modified or discarded after
@@ -106,6 +118,7 @@ impl StreamingDecoder {
     ///
     /// On [`Error::InvalidStream`], discard the current result and reset before reuse.
     pub fn push(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+        let mut cache = [CachedPhrase::default(); CACHE_SIZE];
         let mut consumed = 0;
         let mut written = 0;
         let status = loop {
@@ -139,10 +152,22 @@ impl StreamingDecoder {
             match code {
                 EOI_CODE => self.ended = true,
                 CLEAR_CODE => {
+                    cache.fill(CachedPhrase::default());
                     self.cursor = DictionaryCursor::reset();
                     self.previous = None;
                 }
-                _ => self.expand(code)?,
+                _ => {
+                    self.update_dictionary(code)?;
+                    if code < CLEAR_CODE && written < output.len() {
+                        output[written] = code as u8;
+                        written += 1;
+                        if written == output.len() {
+                            break Status::NeedOutput;
+                        }
+                    } else {
+                        self.expand(code, &output[..written], &mut cache);
+                    }
+                }
             }
         };
         self.total = self.total.saturating_add(written);
@@ -153,7 +178,7 @@ impl StreamingDecoder {
         })
     }
 
-    fn expand(&mut self, code: u16) -> Result<(), Error> {
+    fn update_dictionary(&mut self, code: u16) -> Result<(), Error> {
         if let Some(prefix) = self.previous {
             let next = self.cursor.next_code;
             if code > next {
@@ -181,19 +206,52 @@ impl StreamingDecoder {
             ));
         }
         self.previous = Some(code);
+        Ok(())
+    }
 
+    fn expand(&mut self, code: u16, history: &[u8], cache: &mut [CachedPhrase; CACHE_SIZE]) {
         // Build backwards so the pending suffix is contiguous. At most
         // MAX_TABLE - FIRST_CODE links plus one literal fit in a phrase.
         let mut link = code;
+        let mut ancestor = 0;
         while link >= FIRST_CODE {
+            let hit = cache[link as usize % CACHE_SIZE];
+            if hit.code == link {
+                let end = self.start;
+                self.start -= usize::from(hit.len);
+                self.phrase[self.start..end]
+                    .copy_from_slice(&history[hit.start..hit.start + usize::from(hit.len)]);
+                break;
+            }
             let entry = self.entries[link as usize];
             self.start -= 1;
             self.phrase[self.start] = entry.suffix;
             link = entry.prefix;
+            if self.start == MAX_TABLE - PREFIX_DISTANCE {
+                ancestor = link;
+            }
         }
-        self.start -= 1;
-        self.phrase[self.start] = link as u8;
-        Ok(())
+        if link < FIRST_CODE {
+            self.start -= 1;
+            self.phrase[self.start] = link as u8;
+        }
+        // After a window boundary, related phrases may share a long prefix
+        // without extending one another. Keep a second entry a few links
+        // back so those siblings can also skip most of the walk.
+        let len = MAX_TABLE - self.start;
+        if ancestor >= FIRST_CODE {
+            cache[ancestor as usize % CACHE_SIZE] = CachedPhrase {
+                code: ancestor,
+                start: history.len(),
+                len: (len - PREFIX_DISTANCE) as u16,
+            };
+        }
+        // The next code is read only after the pending phrase drains.
+        cache[code as usize % CACHE_SIZE] = CachedPhrase {
+            code,
+            start: history.len(),
+            len: len as u16,
+        };
     }
 
     /// Check termination after passing all input and draining pending output.

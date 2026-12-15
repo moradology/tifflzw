@@ -1066,6 +1066,46 @@ fn streaming_kwkwk_clear_and_recycled_windows() {
 }
 
 #[test]
+fn streaming_long_prefixes_across_windows_and_clear() {
+    // Build runs through KwKwK, then revisit shorter prefixes, including
+    // codes 64 apart. Redefine the same codes with another byte after CLEAR.
+    let mut codes = Vec::new();
+    let mut expected = Vec::new();
+    for byte in *b"AB" {
+        codes.extend([CLEAR_CODE, u16::from(byte)]);
+        codes.extend(FIRST_CODE..=340);
+        expected.extend(core::iter::repeat_n(byte, 84 * 85 / 2));
+        for code in [340, 324, 276, 340, 324] {
+            codes.push(code);
+            expected.extend(core::iter::repeat_n(byte, usize::from(code - 256)));
+        }
+    }
+    codes.push(EOI_CODE);
+    let src = unpadded_9bit(&codes);
+    // Start the second window with a cold walk of 340 followed by its
+    // cached prefix 324. Also split inside that prefix and poison the window.
+    for size in [84 * 85 / 2, 84 * 85 / 2 + 100, expected.len() + 1] {
+        let mut decoder = StreamingDecoder::new();
+        let mut window = vec![0xee; size];
+        let mut input = src.as_slice();
+        let mut remaining = expected.as_slice();
+        loop {
+            let p = decoder.push(input, &mut window).unwrap();
+            assert_eq!(&window[..p.written], &remaining[..p.written]);
+            remaining = &remaining[p.written..];
+            input = &input[p.consumed..];
+            if p.status == Status::EndOfStream {
+                break;
+            }
+            assert_eq!(p.status, Status::NeedOutput);
+            window.fill(0xee);
+        }
+        assert!(remaining.is_empty() && input.is_empty());
+        decoder.finish(EoiPolicy::Strict).unwrap();
+    }
+}
+
+#[test]
 fn streaming_pending_overflow_and_reset() {
     let src = unpadded_9bit(&[256, 65, 258, 259, 257]);
     let mut d = StreamingDecoder::default();
