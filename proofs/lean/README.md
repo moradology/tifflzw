@@ -28,8 +28,9 @@ Only `propext`, `Classical.choice`, and `Quot.sound` may occur as axiom dependen
   and its phrase ends exactly at the current output position. Normal insertion
   uses the previous start for long entries. KwKwK records the new start for
   long entries. Both normal long copies and KwKwK copies read ranges ending
-  at or before the destination, including when truncated. The KwKwK suffix
-  is a separate write.
+  at or before the destination, including when truncated. On the long-copy path
+  the KwKwK suffix is a separate write (the short fast path emits the packed
+  phrase together).
 
 These handwritten models are not mechanically extracted from Rust. Entries
 represent lengths and offsets only. The proofs do not verify packed entries,
