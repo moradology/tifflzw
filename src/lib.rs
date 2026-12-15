@@ -189,6 +189,7 @@ fn extend_entry(prev: u64, suffix: u8, offset: usize) -> u64 {
 ///
 /// The decoder is a plain value (not thread-local): create one per thread, or reuse one across
 /// strips and tiles. Decoding never allocates.
+#[derive(Clone)]
 pub struct LzwDecoder {
     entries: [u64; MAX_TABLE],
 }
@@ -200,14 +201,14 @@ impl fmt::Debug for LzwDecoder {
 }
 
 impl LzwDecoder {
-    /// Create a decoder with a freshly initialised dictionary (the 256 literal entries).
-    ///
-    /// The decoder resets itself at the start of every decode call, so one instance can
-    /// be reused for any number of strips or tiles.
-    pub fn new() -> Self {
+    /// Create a reusable decoder with all 256 literal entries initialised.
+    #[must_use]
+    pub const fn new() -> Self {
         let mut entries = [0u64; MAX_TABLE];
-        for (i, e) in entries.iter_mut().take(256).enumerate() {
-            *e = (1u64 << 48) | (i as u64);
+        let mut i = 0;
+        while i < 256 {
+            entries[i] = (1u64 << 48) | (i as u64);
+            i += 1;
         }
         Self { entries }
     }
