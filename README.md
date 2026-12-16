@@ -138,6 +138,10 @@ Run `cargo kani --output-format terse -j 2` with Kani 0.68.0.
 ## Testing
 
 - Unit and property tests (`proptest`) cover truncated input, bad codes and buffer limits.
+- The `decoder_sequence` fuzz target compares a reused decoder with fresh decoders and
+  a scalar reference across independent strips. It checks full and prefix results,
+  including bytes left untouched after errors. With nightly and `cargo-fuzz` installed,
+  run `cargo +nightly fuzz run decoder_sequence -- -max_total_time=15`.
 - Differential oracle: `oracle/run.sh` builds `oracle/generate.c` against the libtiff
   version pinned in `oracle/LIBTIFF_VERSION`, available through pkg-config. It
   regenerates three fixtures: an LZW tile that covers 9–12 bit codes and dictionary

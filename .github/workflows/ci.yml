@@ -91,6 +91,20 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo test --doc
 
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo fuzz run decoder_sequence -- -max_total_time=15 -timeout=10 -rss_limit_mb=1024
+
   docs:
     runs-on: ubuntu-24.04
     steps:
@@ -113,12 +127,16 @@ jobs:
           targets: wasm32-unknown-unknown
       - run: cargo check --lib --target wasm32-unknown-unknown
       - run: cargo package
-      - name: Check packaged documentation and licenses
+      - name: Check packaged documentation, licenses and fuzz exclusion
         run: |
           cargo package --list > "$RUNNER_TEMP/contents.txt"
           for file in README.md LICENSE-MIT LICENSE-APACHE; do
             grep -Fx "$file" "$RUNNER_TEMP/contents.txt"
           done
+          if grep '^fuzz/' "$RUNNER_TEMP/contents.txt"; then
+            echo "Unexpected fuzz files in package" >&2
+            exit 1
+          fi
 
   msrv:
     runs-on: ubuntu-24.04
