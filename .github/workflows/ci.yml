@@ -51,6 +51,26 @@ jobs:
           cargo kani setup
       - run: cargo kani --output-format terse -j 2
 
+  miri:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          components: miri, rust-src
+      - run: cargo +nightly miri setup
+      # This library does not track Cargo.lock.
+      - run: cargo +nightly generate-lockfile
+      - name: Check decoder and libtiff fixtures under Miri
+        env:
+          # Keep isolation enabled. Fixtures are embedded and proptest needs no files.
+          MIRIFLAGS: >-
+            -Zmiri-env-set=PROPTEST_CASES=4
+            -Zmiri-env-set=PROPTEST_DISABLE_FAILURE_PERSISTENCE=1
+        run: cargo +nightly miri test --locked --lib --test libtiff
+
   ci:
     name: stable (${{ matrix.os }})
     strategy:
