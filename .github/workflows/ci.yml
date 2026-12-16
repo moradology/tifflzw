@@ -91,6 +91,17 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo test --doc
 
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      - run: cargo doc --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings --cfg docsrs
+
   release-checks:
     runs-on: ubuntu-24.04
     steps:
@@ -101,9 +112,6 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo check --lib --target wasm32-unknown-unknown
-      - run: cargo doc --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
       - run: cargo package
       - name: Check packaged documentation and licenses
         run: |
@@ -119,4 +127,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19 # 1.88.0
-      - run: cargo check --lib
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo check --all-targets
+      - run: cargo test --lib --tests
