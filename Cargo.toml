@@ -11,11 +11,15 @@ description = "Fast, zero-dependency, hostile-input-hardened TIFF LZW decoder in
 keywords = ["lzw", "tiff", "geotiff", "compression", "decoder"]
 categories = ["compression", "multimedia::images"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dev-dependencies]
 proptest = "1"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(docsrs)'] }
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
