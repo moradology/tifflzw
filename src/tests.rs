@@ -171,6 +171,63 @@ impl CodeBuilder {
 }
 
 #[test]
+fn long_kwkwk_copy_at_output_limit() {
+    // Each next-code reference copies the preceding run and appends one byte.
+    let mut builder = CodeBuilder::new();
+    builder.push(b'A' as u16);
+    for _ in 2..=17 {
+        builder.push(builder.next_code);
+    }
+    let stream = builder.finish();
+    let prefix_len = (1..=16).sum::<usize>();
+    let required = prefix_len + 17;
+    // The last phrase takes the tail loop at 15 bytes and the fast loop at 16.
+    for remaining in [15, 16, 17] {
+        let capacity = prefix_len + remaining;
+        let mut out = vec![0xcc; capacity];
+        let expected = if capacity < required {
+            Err(Error::OutputOverflow { capacity, required })
+        } else {
+            Ok(required)
+        };
+        assert_eq!(decode(&stream, &mut out), expected);
+        assert!(out.iter().all(|&b| b == b'A'));
+    }
+}
+
+#[test]
+fn lzw_12bit_batch_at_end_of_input() {
+    let mut builder = CodeBuilder::new();
+    while builder.width < 12 {
+        builder.push(b'A' as u16);
+    }
+    let prefix_len = builder.codes.len() - 1; // Exclude CLEAR.
+    let bits: usize = builder.codes.iter().map(|&(_, w)| usize::from(w)).sum();
+    assert_eq!(bits % 8, 7);
+    for byte in *b"BCDE" {
+        builder.push(u16::from(byte));
+    }
+    let stream = builder.finish();
+
+    // With exactly eight bytes left the batch load reaches the allocation end.
+    // Seven forces the tail loop, and six cuts through the fourth code.
+    let mut dec = LzwDecoder::new();
+    for (remaining, written) in [(6, 3), (7, 4), (8, 4), (9, 4)] {
+        let src = stream[..bits / 8 + remaining].to_vec().into_boxed_slice();
+        let mut out = vec![0xcc; prefix_len + 40];
+        let expected = if remaining == 9 {
+            Ok(prefix_len + written)
+        } else {
+            Err(Error::MissingEoi)
+        };
+        assert_eq!(dec.decode(&src, &mut out), expected);
+        assert!(out[..prefix_len].iter().all(|&b| b == b'A'));
+        assert_eq!(&out[prefix_len..prefix_len + written], &b"BCDE"[..written]);
+        assert!(out[prefix_len + written..].iter().all(|&b| b == 0xcc));
+    }
+}
+
+#[test]
 fn lzw_12bit_batch_long_followed_by_short_never_overflows_or_underflows() {
     // Grow a run of 'A' via KwKwK: after literal 'A', emitting `next_code` each time yields
     // code 258 + i = "A" * (i + 2). So the code for length L is `258 + L - 2`.
