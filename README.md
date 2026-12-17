@@ -91,6 +91,16 @@ data. Both policies reject pending output. `EoiPolicy::Tolerant` accepts
 a missing EOI and any partial final code, so verify the decoded length.
 Use `reset()` before the next strip or tile.
 
+## TIFF 6.0 compatibility
+
+For compatibility with libtiff, even strict decoding accepts two departures
+from TIFF 6.0 encoding rules:
+
+- A stream may start with a literal byte instead of an initial `CLEAR` (256).
+- If the encoder continues past code 4094, the decoder fills entry 4095.
+  The full 4096-entry dictionary then stays frozen until the next `CLEAR`.
+  Existing codes, including 4095, remain valid at 12 bits.
+
 ## Properties
 
 | | |
