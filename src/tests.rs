@@ -43,6 +43,23 @@ fn const_decoder_and_clone_decode_identically() {
 }
 
 #[test]
+fn accepts_initial_literal_without_clear() {
+    let mut decoder = LzwDecoder::new();
+    let mut one = [0; 1];
+    assert_eq!(
+        decoder.decode(&unpadded_9bit(&[65, EOI_CODE]), &mut one),
+        Ok(1)
+    );
+    assert_eq!(&one, b"A");
+
+    // Enough input and output for the fast loop to define and reuse code 258.
+    let stream = unpadded_9bit(&[65, 66, FIRST_CODE, 67, 68, 69, 70, 71, 72, EOI_CODE]);
+    let mut out = [0; 32];
+    assert_eq!(decoder.decode(&stream, &mut out), Ok(10));
+    assert_eq!(&out[..10], b"ABABCDEFGH");
+}
+
+#[test]
 fn full_output_allows_control_codes_and_counts_a_dictionary_phrase() {
     let stream = |codes: &[u16]| pack_lzw_codes(&codes.iter().map(|&c| (c, 9)).collect::<Vec<_>>());
     let mut dec = LzwDecoder::new();

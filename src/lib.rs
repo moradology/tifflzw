@@ -241,6 +241,10 @@ unsafe fn read_code_slow(
 
 /// Reusable flat-table state for high-throughput MSB-first TIFF LZW decoding.
 ///
+/// For libtiff compatibility, even strict decoding accepts a leading literal
+/// without `CLEAR` (256). Once entry 4095 is defined, the decoder keeps using
+/// the full 12-bit dictionary without adding entries until the next `CLEAR`.
+///
 /// Compact 8-byte dictionary entries (`[u64; 4096]` = 32 KiB, 100% L1d-resident on Zen 4 & M5):
 /// - Bits `48..64`: decoded string length (`1..=4096`).
 /// - If `len <= 6`: bits `0..48` hold the exact 1..6 decoded bytes inline (little-endian),
