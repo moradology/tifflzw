@@ -171,7 +171,7 @@ impl DictionaryCursor {
 }
 
 #[inline(always)]
-fn extend_entry(prev: u64, suffix: u8, offset: usize) -> u64 {
+const fn extend_entry(prev: u64, suffix: u8, offset: usize) -> u64 {
     let len = prev >> 48;
     if len < 6 {
         (prev + (1 << 48)) | ((suffix as u64) << (len * 8))
@@ -196,6 +196,20 @@ unsafe fn store_short(out_ptr: *mut u8, out_pos: usize, value: u64, len: usize, 
         let next = u64::from_le((out_ptr.add(out_pos + 8) as *const u64).read_unaligned());
         *ahead = (*ahead >> shift) | (next << (64 - shift));
     }
+}
+
+/// # Safety
+/// `src` must have eight readable bytes and `bit_off` must be in 0..=7.
+#[inline(always)]
+unsafe fn read_batch_12(src: *const u8, bit_off: u32) -> [u16; 4] {
+    // SAFETY: The caller guarantees eight readable bytes, with no alignment requirement.
+    let aligned = u64::from_be_bytes(unsafe { src.cast::<[u8; 8]>().read_unaligned() }) << bit_off;
+    [
+        (aligned >> 52) as u16,
+        ((aligned >> 40) & 0xFFF) as u16,
+        ((aligned >> 28) & 0xFFF) as u16,
+        ((aligned >> 16) & 0xFFF) as u16,
+    ]
 }
 
 /// Read a `code_bits`-wide big-endian LZW code from the tail of `src_ptr[..src_len]`.
@@ -240,6 +254,12 @@ unsafe fn read_code_slow(
 #[derive(Clone)]
 pub struct LzwDecoder {
     entries: [u64; MAX_TABLE],
+    #[cfg(kani)]
+    prefix: Option<kani_proofs::Prefix>,
+    #[cfg(kani)]
+    fast_long_kwkwk: bool,
+    #[cfg(kani)]
+    fast_long_normal: bool,
 }
 
 impl fmt::Debug for LzwDecoder {
@@ -258,7 +278,15 @@ impl LzwDecoder {
             entries[i] = (1u64 << 48) | (i as u64);
             i += 1;
         }
-        Self { entries }
+        Self {
+            entries,
+            #[cfg(kani)]
+            prefix: None,
+            #[cfg(kani)]
+            fast_long_kwkwk: false,
+            #[cfg(kani)]
+            fast_long_normal: false,
+        }
     }
 
     /// Decode a prefix of a TIFF MSB-first (early-change) LZW stream into `out`.
@@ -401,12 +429,19 @@ impl LzwDecoder {
                 }
             };
         }
-        reload_ahead!();
-
         let mut cursor = DictionaryCursor::reset();
         let mut prev_out_pos: usize = 0;
         // Every phrase has a positive packed length, so zero means awaiting a literal.
         let mut prev_entry: u64 = 0;
+
+        #[cfg(kani)]
+        if let Some(prefix) = self.prefix.take() {
+            cursor.next_code = prefix.next_code;
+            prev_entry = self.entries[(cursor.next_code - 1) as usize];
+            prev_out_pos = prefix.prev_out_pos;
+            out_pos = prefix.out_pos;
+        }
+        reload_ahead!();
 
         let entries = &mut self.entries;
 
@@ -440,6 +475,8 @@ impl LzwDecoder {
                     }
                 } else if out_len - out_pos >= len {
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
+                    #[cfg(kani)]
+                    assert!(off + len <= out_pos && out_pos + len <= out_len);
                     // SAFETY: Dictionary entry `off..off+len` was previously written before `out_pos` (non-overlapping) and `out_pos + len <= out_len`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -451,6 +488,8 @@ impl LzwDecoder {
                 } else {
                     let avail = out_len - out_pos;
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
+                    #[cfg(kani)]
+                    assert!(off + avail <= out_pos && out_pos + avail <= out_len);
                     // SAFETY: Dictionary entry `off..off+avail` was previously written before `out_pos` (non-overlapping) and `out_pos + avail == out_len`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -487,15 +526,8 @@ impl LzwDecoder {
                 while bits.has_fast_chunk(src_len) && out_len - out_pos >= 40 {
                     let byte_pos = bits.byte_pos();
                     let bit_off = bits.bit_off();
-                    // SAFETY: `has_fast_chunk` guarantees `byte_pos + 8 <= src_len`, so 8 readable bytes exist at `src_ptr.add(byte_pos)`.
-                    let aligned = u64::from_be_bytes(unsafe {
-                        (src_ptr.add(byte_pos) as *const [u8; 8]).read_unaligned()
-                    }) << bit_off;
-
-                    let c0 = (aligned >> 52) as u16;
-                    let c1 = ((aligned >> 40) & 0xFFF) as u16;
-                    let c2 = ((aligned >> 28) & 0xFFF) as u16;
-                    let c3 = ((aligned >> 16) & 0xFFF) as u16;
+                    // SAFETY: has_fast_chunk guarantees eight readable bytes.
+                    let [c0, c1, c2, c3] = unsafe { read_batch_12(src_ptr.add(byte_pos), bit_off) };
 
                     if c0 < cursor.next_code
                         && (c0 & !1) != CLEAR_CODE
@@ -537,6 +569,11 @@ impl LzwDecoder {
             bits.advance(cursor.code_bits);
 
             if code < cursor.next_code && (code & !1) != CLEAR_CODE {
+                #[cfg(kani)]
+                {
+                    // Record dispatch before a partial copy can return early.
+                    self.fast_long_normal |= (entries[code as usize] >> 48) > 6;
+                }
                 emit_normal!(code, insert: prev_entry != 0, grow_width: true);
                 continue;
             }
@@ -567,6 +604,12 @@ impl LzwDecoder {
                     // SAFETY: Main loop guard guarantees `out_len - out_pos >= 16`, `1 <= new_len <= 6`, and `ahead` is valid.
                     unsafe { store_short(out_ptr, out_pos, new_entry, new_len, &mut ahead) };
                 } else if out_len - out_pos >= new_len {
+                    #[cfg(kani)]
+                    {
+                        self.fast_long_kwkwk = true;
+                        assert!(prev_out_pos + prev_len as usize <= out_pos);
+                        assert!(out_pos + new_len <= out_len);
+                    }
                     // SAFETY: `prev_out_pos + prev_len <= out_pos` (non-overlapping) and `out_pos + prev_len + 1 <= out_len`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -579,6 +622,11 @@ impl LzwDecoder {
                 } else {
                     let avail = out_len - out_pos;
                     let copy_prev = avail.min(prev_len as usize);
+                    #[cfg(kani)]
+                    {
+                        self.fast_long_kwkwk = true;
+                        assert!(prev_out_pos + copy_prev <= out_pos && out_pos + avail <= out_len);
+                    }
                     // SAFETY: `prev_out_pos + copy_prev <= out_pos` (non-overlapping) and `out_pos + avail == out_len`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -637,6 +685,8 @@ impl LzwDecoder {
                 let new_len = (prev_len as usize) + 1;
                 let avail = (out_len - out_pos).min(new_len);
                 let copy_prev = avail.min(prev_len as usize);
+                #[cfg(kani)]
+                assert!(prev_out_pos + copy_prev <= out_pos && out_pos + avail <= out_len);
                 // SAFETY: `prev_out_pos + copy_prev <= out_pos` (non-overlapping) and `out_pos + avail <= out_len`.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
