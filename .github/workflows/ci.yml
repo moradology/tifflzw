@@ -42,17 +42,15 @@ jobs:
             ~/.cargo/bin/cargo-kani
             ~/.cargo/bin/kani
             ~/.kani
-          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}
+            ~/.rustup/toolchains/nightly-*
+          key: kani-${{ runner.os }}-${{ runner.arch }}-${{ env.KANI_VERSION }}-v2
       - name: Install Kani
         if: steps.kani-cache.outputs.cache-hit != 'true'
         run: |
           cargo install --locked kani-verifier --version "${KANI_VERSION}"
           cargo kani setup
       - name: Run Kani formal verification harnesses
-        run: |
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.cargo/bin:$PATH"
-          cargo kani --all-features --output-format terse -j 2
+        run: cargo kani --output-format terse -j 2
 
   miri:
     runs-on: ubuntu-24.04

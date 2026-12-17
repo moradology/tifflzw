@@ -145,7 +145,7 @@ fn kani_batch_12bit_four_codes() {
 #[kani::proof]
 fn kani_width_growth() {
     let width: u32 = kani::any();
-    kani::assume((9..=11).contains(&width));
+    kani::assume((9..=12).contains(&width));
     let limit = (1u16 << width) - 1;
     let mut cursor = DictionaryCursor {
         next_code: limit - 2,
@@ -156,22 +156,38 @@ fn kani_width_growth() {
     cursor.insert::<true, _>(&mut entries, 1);
     assert!(cursor.code_bits == width && cursor.next_code == limit - 1);
     cursor.insert::<true, _>(&mut entries, 2);
-    assert!(cursor.code_bits == width + 1 && cursor.next_code == limit);
-    assert!(cursor.max_code == 2 * limit + 1);
+    assert!(cursor.next_code == limit);
+    if width == 12 {
+        assert!(cursor.code_bits == 12 && cursor.max_code == 4095);
+        cursor.insert::<true, _>(&mut entries, 3);
+        assert!(cursor.next_code == 4096);
+        assert!(cursor.code_bits == 12 && cursor.max_code == 4095);
+    } else {
+        assert!(cursor.code_bits == width + 1);
+        assert!(cursor.max_code == 2 * limit + 1);
+    }
 }
 
 #[kani::proof]
 #[kani::unwind(9)]
 fn kani_long_entry_copy() {
-    // Literal A, six KwKwK codes (258..=263), then reuse 263. This
-    // reaches both partial and complete seven-byte dictionary copies.
-    let src = [32, 192, 160, 112, 72, 44, 26, 15, 7];
+    // Literal A, six KwKwK codes (258..=263), then reuse 263. EOI
+    // terminates the stream before the fast reader's padding becomes data.
+    let src = [
+        32, 192, 160, 112, 72, 44, 26, 15, 7, 128, 128, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
     let mut decoder = const { LzwDecoder::new() };
-    let mut out = [0u8; 35];
+    let mut out = [0u8; 48];
     let capacity: usize = kani::any();
-    kani::assume((28..=35).contains(&capacity));
+    // Keep partial copies and leave 20 bytes free at the last code for the fast loop.
+    kani::assume((28..=35).contains(&capacity) || capacity == out.len());
     let n = decoder.decode_prefix(&src, &mut out[..capacity]).unwrap();
-    assert!(n == capacity);
+    assert!(n == capacity.min(35));
+    kani::cover!(decoder.fast_long_kwkwk);
+    kani::cover!(decoder.fast_long_normal);
+    if capacity == out.len() {
+        assert!(decoder.fast_long_kwkwk && decoder.fast_long_normal);
+    }
     let i: usize = kani::any();
     kani::assume(i < out.len());
     assert!(out[i] == if i < n { b'A' } else { 0 });

@@ -254,6 +254,10 @@ unsafe fn read_code_slow(
 #[derive(Clone)]
 pub struct LzwDecoder {
     entries: [u64; MAX_TABLE],
+    #[cfg(kani)]
+    fast_long_kwkwk: bool,
+    #[cfg(kani)]
+    fast_long_normal: bool,
 }
 
 impl fmt::Debug for LzwDecoder {
@@ -272,7 +276,13 @@ impl LzwDecoder {
             entries[i] = (1u64 << 48) | (i as u64);
             i += 1;
         }
-        Self { entries }
+        Self {
+            entries,
+            #[cfg(kani)]
+            fast_long_kwkwk: false,
+            #[cfg(kani)]
+            fast_long_normal: false,
+        }
     }
 
     /// Decode a prefix of a TIFF MSB-first (early-change) LZW stream into `out`.
@@ -549,6 +559,10 @@ impl LzwDecoder {
 
             if code < cursor.next_code && (code & !1) != CLEAR_CODE {
                 emit_normal!(code, insert: prev_entry != 0, grow_width: true);
+                #[cfg(kani)]
+                {
+                    self.fast_long_normal |= (prev_entry >> 48) > 6;
+                }
                 continue;
             }
 
@@ -578,6 +592,10 @@ impl LzwDecoder {
                     // SAFETY: Main loop guard guarantees `out_len - out_pos >= 16`, `1 <= new_len <= 6`, and `ahead` is valid.
                     unsafe { store_short(out_ptr, out_pos, new_entry, new_len, &mut ahead) };
                 } else if out_len - out_pos >= new_len {
+                    #[cfg(kani)]
+                    {
+                        self.fast_long_kwkwk = true;
+                    }
                     // SAFETY: `prev_out_pos + prev_len <= out_pos` (non-overlapping) and `out_pos + prev_len + 1 <= out_len`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
