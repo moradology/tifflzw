@@ -198,6 +198,20 @@ unsafe fn store_short(out_ptr: *mut u8, out_pos: usize, value: u64, len: usize, 
     }
 }
 
+/// # Safety
+/// `src` must have eight readable bytes and `bit_off` must be in 0..=7.
+#[inline(always)]
+unsafe fn read_batch_12(src: *const u8, bit_off: u32) -> [u16; 4] {
+    // SAFETY: The caller guarantees eight readable bytes, with no alignment requirement.
+    let aligned = u64::from_be_bytes(unsafe { src.cast::<[u8; 8]>().read_unaligned() }) << bit_off;
+    [
+        (aligned >> 52) as u16,
+        ((aligned >> 40) & 0xFFF) as u16,
+        ((aligned >> 28) & 0xFFF) as u16,
+        ((aligned >> 16) & 0xFFF) as u16,
+    ]
+}
+
 /// Read a `code_bits`-wide big-endian LZW code from the tail of `src_ptr[..src_len]`.
 ///
 /// # Safety
@@ -440,6 +454,8 @@ impl LzwDecoder {
                     }
                 } else if out_len - out_pos >= len {
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
+                    #[cfg(kani)]
+                    assert!(off + len <= out_pos && out_pos + len <= out_len);
                     // SAFETY: Dictionary entry `off..off+len` was previously written before `out_pos` (non-overlapping) and `out_pos + len <= out_len`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -451,6 +467,8 @@ impl LzwDecoder {
                 } else {
                     let avail = out_len - out_pos;
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
+                    #[cfg(kani)]
+                    assert!(off + avail <= out_pos && out_pos + avail <= out_len);
                     // SAFETY: Dictionary entry `off..off+avail` was previously written before `out_pos` (non-overlapping) and `out_pos + avail == out_len`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -487,15 +505,8 @@ impl LzwDecoder {
                 while bits.has_fast_chunk(src_len) && out_len - out_pos >= 40 {
                     let byte_pos = bits.byte_pos();
                     let bit_off = bits.bit_off();
-                    // SAFETY: `has_fast_chunk` guarantees `byte_pos + 8 <= src_len`, so 8 readable bytes exist at `src_ptr.add(byte_pos)`.
-                    let aligned = u64::from_be_bytes(unsafe {
-                        (src_ptr.add(byte_pos) as *const [u8; 8]).read_unaligned()
-                    }) << bit_off;
-
-                    let c0 = (aligned >> 52) as u16;
-                    let c1 = ((aligned >> 40) & 0xFFF) as u16;
-                    let c2 = ((aligned >> 28) & 0xFFF) as u16;
-                    let c3 = ((aligned >> 16) & 0xFFF) as u16;
+                    // SAFETY: has_fast_chunk guarantees eight readable bytes.
+                    let [c0, c1, c2, c3] = unsafe { read_batch_12(src_ptr.add(byte_pos), bit_off) };
 
                     if c0 < cursor.next_code
                         && (c0 & !1) != CLEAR_CODE
@@ -637,6 +648,8 @@ impl LzwDecoder {
                 let new_len = (prev_len as usize) + 1;
                 let avail = (out_len - out_pos).min(new_len);
                 let copy_prev = avail.min(prev_len as usize);
+                #[cfg(kani)]
+                assert!(prev_out_pos + copy_prev <= out_pos && out_pos + avail <= out_len);
                 // SAFETY: `prev_out_pos + copy_prev <= out_pos` (non-overlapping) and `out_pos + avail <= out_len`.
                 unsafe {
                     core::ptr::copy_nonoverlapping(

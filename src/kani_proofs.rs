@@ -1,12 +1,15 @@
-use super::{BitCursor, LzwDecoder, extend_entry, read_code_slow, store_short};
+use super::{
+    BitCursor, DictionaryCursor, LzwDecoder, MAX_TABLE, extend_entry, read_batch_12,
+    read_code_slow, store_short,
+};
 
-fn word(bytes: &[u8; 24], pos: usize) -> u64 {
+fn word(bytes: &[u8], pos: usize) -> u64 {
     u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap())
 }
 
 #[kani::proof]
 #[kani::unwind(9)]
-fn kani_store_short_preserves_tail_and_ahead() {
+fn kani_store_short_preserves_lookahead() {
     let value: u64 = kani::any();
     let len: usize = kani::any();
     let out_pos: usize = kani::any();
@@ -33,9 +36,18 @@ fn kani_store_short_preserves_tail_and_ahead() {
     assert!(ahead == word(&out, end));
 }
 
+// Independent MSB-first oracle, reading one bit at a time.
+fn reference_code(src: &[u8], start: usize, width: usize) -> u16 {
+    let mut code = 0u16;
+    for bit in start..start + width {
+        code = (code << 1) | u16::from((src[bit / 8] >> (7 - bit % 8)) & 1);
+    }
+    code
+}
+
 #[kani::proof]
-#[kani::unwind(9)]
-fn kani_read_code_slow_bounds() {
+#[kani::unwind(13)]
+fn kani_read_code_slow_exact() {
     let src: [u8; 10] = kani::any();
     let src_len: usize = kani::any();
     kani::assume(src_len <= src.len());
@@ -52,7 +64,7 @@ fn kani_read_code_slow_bounds() {
     let end = bit_pos + u64::from(code_bits);
     assert!(code.is_some() == (end <= bits.src_bits));
     if let Some(code) = code {
-        assert!(code < (1u16 << code_bits));
+        assert!(code == reference_code(src, bit_pos as usize, code_bits as usize));
         assert!(bits.bit_pos == end);
     } else {
         assert!(bits.bit_pos == bit_pos);
@@ -78,22 +90,89 @@ fn kani_extend_entry_packing() {
 
 #[kani::proof]
 #[kani::unwind(9)]
-fn kani_decode_small_hostile() {
+fn kani_decode_bounded_safety() {
     // Four codes suffice for two literals, a dictionary reference and EOI.
     // Evaluate the 256 literal initializers at compile time.
     let mut decoder = const { LzwDecoder::new() };
     let src: [u8; 5] = kani::any();
     let mut out: [u8; 24] = kani::any();
     let before = out;
-    let res = decoder.decode(&src, &mut out);
+    let capacity: usize = kani::any();
+    kani::assume(capacity <= out.len());
+    let res = decoder.decode(&src, &mut out[..capacity]);
     kani::cover!(res.is_ok());
     kani::cover!(matches!(res, Ok(4)));
     if let Ok(n) = res {
-        assert!(n <= out.len());
+        assert!(n <= capacity);
         // An arbitrary index checks the entire tail without unrolling 24 iterations.
         let i: usize = kani::any();
         if n <= i && i < out.len() {
             assert!(out[i] == before[i]);
         }
     }
+}
+
+#[kani::proof]
+#[kani::unwind(13)]
+fn kani_batch_12bit_four_codes() {
+    let src: [u8; 8] = kani::any();
+    let offset: u32 = kani::any();
+    kani::assume(offset <= 7);
+    assert!(offset + 4 * 12 <= 55 && offset + 4 * 12 <= 64);
+    // SAFETY: Eight readable bytes and an intra-byte offset.
+    let codes = unsafe { read_batch_12(src.as_ptr(), offset) };
+    for i in 0..4 {
+        assert!(codes[i] == reference_code(&src, offset as usize + 12 * i, 12));
+    }
+
+    // The minimum permitted window is the worst case for headroom.
+    let mut out = [0u8; 40];
+    let mut pos = 0;
+    let mut ahead = word(&out, pos);
+    for _ in 0..4 {
+        let len: usize = kani::any();
+        kani::assume((1..=6).contains(&len));
+        assert!(out.len() - pos >= 16);
+        // SAFETY: The window fits, len is bounded, and each store advances ahead.
+        unsafe { store_short(out.as_mut_ptr(), pos, kani::any(), len, &mut ahead) };
+        pos += len;
+    }
+    assert!(out.len() - pos >= 16);
+}
+
+// A four-code stream cannot fill even the nine-bit dictionary. Exercise
+// production insertion immediately before and at each early-change threshold.
+#[kani::proof]
+fn kani_width_growth() {
+    let width: u32 = kani::any();
+    kani::assume((9..=11).contains(&width));
+    let limit = (1u16 << width) - 1;
+    let mut cursor = DictionaryCursor {
+        next_code: limit - 2,
+        code_bits: width,
+        max_code: limit,
+    };
+    let mut entries = [0u64; MAX_TABLE];
+    cursor.insert::<true, _>(&mut entries, 1);
+    assert!(cursor.code_bits == width && cursor.next_code == limit - 1);
+    cursor.insert::<true, _>(&mut entries, 2);
+    assert!(cursor.code_bits == width + 1 && cursor.next_code == limit);
+    assert!(cursor.max_code == 2 * limit + 1);
+}
+
+#[kani::proof]
+#[kani::unwind(9)]
+fn kani_long_entry_copy() {
+    // Literal A, six KwKwK codes (258..=263), then reuse 263. This
+    // reaches both partial and complete seven-byte dictionary copies.
+    let src = [32, 192, 160, 112, 72, 44, 26, 15, 7];
+    let mut decoder = const { LzwDecoder::new() };
+    let mut out = [0u8; 35];
+    let capacity: usize = kani::any();
+    kani::assume((28..=35).contains(&capacity));
+    let n = decoder.decode_prefix(&src, &mut out[..capacity]).unwrap();
+    assert!(n == capacity);
+    let i: usize = kani::any();
+    kani::assume(i < out.len());
+    assert!(out[i] == if i < n { b'A' } else { 0 });
 }
