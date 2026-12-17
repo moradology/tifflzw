@@ -50,7 +50,8 @@ jobs:
           cargo install --locked kani-verifier --version "${KANI_VERSION}"
           cargo kani setup
       - name: Run Kani formal verification harnesses
-        run: cargo kani --output-format terse -j 2
+        # The bounded decoder alone can use about 8 GB on a 16 GB runner.
+        run: cargo kani --output-format terse -j 1
 
   miri:
     runs-on: ubuntu-24.04

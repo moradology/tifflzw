@@ -168,27 +168,84 @@ fn kani_width_growth() {
     }
 }
 
-#[kani::proof]
-#[kani::unwind(9)]
-fn kani_long_entry_copy() {
-    // Literal A, six KwKwK codes (258..=263), then reuse 263. EOI
-    // terminates the stream before the fast reader's padding becomes data.
-    let src = [
-        32, 192, 160, 112, 72, 44, 26, 15, 7, 128, 128, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut decoder = const { LzwDecoder::new() };
-    let mut out = [0u8; 48];
-    let capacity: usize = kani::any();
-    // Keep partial copies and leave 20 bytes free at the last code for the fast loop.
-    kani::assume((28..=35).contains(&capacity) || capacity == out.len());
-    let n = decoder.decode_prefix(&src, &mut out[..capacity]).unwrap();
-    assert!(n == capacity.min(35));
-    kani::cover!(decoder.fast_long_kwkwk);
-    kani::cover!(decoder.fast_long_normal);
-    if capacity == out.len() {
-        assert!(decoder.fast_long_kwkwk && decoder.fast_long_normal);
+// State after the literal A and next-code references 258..=272. These
+// 16 nine-bit codes end on a byte boundary, so the suffix starts at bit 0.
+#[derive(Clone)]
+pub(super) struct Prefix {
+    pub(super) next_code: u16,
+    pub(super) prev_out_pos: usize,
+    pub(super) out_pos: usize,
+}
+
+const fn long_prefix() -> LzwDecoder {
+    let mut decoder = LzwDecoder::new();
+    let mut entry = decoder.entries[b'A' as usize];
+    let mut pos = 1;
+    let mut code = super::FIRST_CODE;
+    while code <= 272 {
+        entry = extend_entry(entry, b'A', pos);
+        decoder.entries[code as usize] = entry;
+        pos += (entry >> 48) as usize;
+        code += 1;
+    }
+    decoder.prefix = Some(Prefix {
+        next_code: code,
+        prev_out_pos: pos - 16,
+        out_pos: pos,
+    });
+    decoder
+}
+
+const PREFIX_LEN: usize = 136; // 1 + ... + 16
+
+fn check_long_copy<const CAP: usize>() {
+    // 273 (KwKwK), 273 (normal lookup of the newly inserted entry), EOI.
+    // Pad to keep even EOI in the fast reader, avoiding the tail byte loop.
+    let codes = (273u64 << 55) | (273u64 << 46) | (257u64 << 37);
+    let mut src = [0u8; 10];
+    src[..8].copy_from_slice(&codes.to_be_bytes());
+    let mut decoder = const { long_prefix() };
+    let mut out = const {
+        let mut bytes = [0u8; CAP];
+        let mut i = 0;
+        while i < PREFIX_LEN {
+            bytes[i] = b'A';
+            i += 1;
+        }
+        bytes
+    };
+    let n = decoder.decode_prefix(&src, &mut out).unwrap();
+    assert!(n == CAP.min(PREFIX_LEN + 34));
+    assert!(decoder.fast_long_kwkwk);
+    if CAP == PREFIX_LEN + 16 {
+        assert!(!decoder.fast_long_normal);
+        kani::cover!(decoder.fast_long_kwkwk && n == CAP);
+    } else {
+        assert!(decoder.fast_long_normal);
+        kani::cover!(decoder.fast_long_kwkwk && decoder.fast_long_normal);
     }
     let i: usize = kani::any();
-    kani::assume(i < out.len());
+    kani::assume(i < CAP);
     assert!(out[i] == if i < n { b'A' } else { 0 });
+}
+
+// Keep each output allocation concrete and end truncated copies at its
+// boundary. Only the checked byte index is symbolic. Unwind one extra
+// iteration beyond the number of codes consumed in each case.
+#[kani::proof]
+#[kani::unwind(4)]
+fn kani_long_entry_copy() {
+    check_long_copy::<{ PREFIX_LEN + 34 + 16 }>();
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn kani_long_entry_kwkwk_truncated() {
+    check_long_copy::<{ PREFIX_LEN + 16 }>();
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn kani_long_entry_normal_truncated() {
+    check_long_copy::<{ PREFIX_LEN + 17 + 16 }>();
 }

@@ -132,8 +132,11 @@ The [Kani harnesses](src/kani_proofs.rs) check the Rust implementation directly.
 - For every 5-byte input and initial 24-byte output, a successful strict
   decode returns an in-bounds length and preserves every byte after it.
   This covers at most four 9-bit codes.
+- Starting from the dictionary and output after runs of 1–16 A bytes, the
+  fast loop builds a 17-byte KwKwK phrase and reuses it as a normal entry.
+  Each copy is also checked with only 16 bytes of output remaining.
 
-Run `cargo kani --output-format terse -j 2` with Kani 0.68.0.
+Run `cargo kani --output-format terse -j 1` with Kani 0.68.0.
 
 ## Testing
 
